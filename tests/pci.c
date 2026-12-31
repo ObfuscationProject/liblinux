@@ -860,6 +860,23 @@ static int flood(unsigned turn)
     return 0;
 }
 
+// A native side that empties the ring only now and then. The card keeps the rest, and nothing is lost.
+static int slow(unsigned turn)
+{
+    if (!turn)
+        phase = taken = offered = 0;
+    if (!net.link.up)
+        return 1;
+    while (offered < 1000 && give_count < 40)
+        peer_sends(200, offered++);
+    if (++phase % 3)
+        return 1;
+    while (taken < offered && native_receives(200, taken))
+        ++taken;
+    CHECK(phase < 3000 && !net.link.stats.rx_dropped);
+    return taken < 1000;
+}
+
 // The card takes a tag off, and the native side sees the frame as it was on the cable.
 static int tagged(unsigned turn)
 {
@@ -931,6 +948,7 @@ int main(int argc, char** argv)
     want.down = false;
     CHECK(run("stuck card", stuck, 1024));
     CHECK(run("flood", flood, 1024));
+    CHECK(run("slow reader", slow, 1024));
     CHECK(run("tagged frame", tagged, 1024) && phase == 1000);
     // The supervisor may stop the domain at any time, also while the driver sleeps in its probe.
     for (want.stop_at = 1; want.stop_at < 60; ++want.stop_at)
@@ -942,6 +960,6 @@ int main(int argc, char** argv)
         refused += !run_alone("little memory", both_ways, pages);
     CHECK(refused > 0 && refused < 8);
     printf("liblinux scope=hosted driver=e1000e traffic=pass msi=pass line=pass cable=pass hang=pass flood=pass "
-           "vlan=pass stop=pass memory=pass\n");
+           "backlog=pass vlan=pass stop=pass memory=pass\n");
     return 0;
 }

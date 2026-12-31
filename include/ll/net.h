@@ -112,6 +112,8 @@ struct napi_struct {
 	int (*poll)(struct napi_struct *napi, int budget);
 	int weight;
 	unsigned int napi_id;
+	/* It handles sent frames only. */
+	bool sends;
 	bool enabled, scheduled, missed, added;
 };
 
@@ -302,12 +304,13 @@ struct rx_queue_attribute {
 #define __ATTR_RO(name) { .attr = { #name, 0444 }, .show = name##_show }
 
 /* NAPI: a device's soft interrupt that polls up to its weight and is then run again. */
-void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight);
-#define netif_napi_add_config(net, napi, poll, index) ((void)(index), ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT))
-#define netif_napi_add(net, napi, poll) ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT)
+void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight,
+		 bool sends);
+#define netif_napi_add_config(net, napi, poll, index) ((void)(index), ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT, false))
+#define netif_napi_add(net, napi, poll) ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT, false)
 #define netif_napi_del(napi) __netif_napi_del(napi)
 #define netif_napi_set_irq(napi, irq) ((void)(napi), (void)(irq))
-#define netif_napi_add_tx_weight(net, napi, poll, weight) ll_napi_add(net, napi, poll, weight)
+#define netif_napi_add_tx_weight(net, napi, poll, weight) ll_napi_add(net, napi, poll, weight, true)
 void __netif_napi_del(struct napi_struct *napi);
 void napi_enable(struct napi_struct *napi);
 void napi_disable(struct napi_struct *napi);

@@ -212,11 +212,13 @@ u32 ll_exec_next(u32 limit)
 	return limit;
 }
 
-void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight)
+void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight,
+		 bool sends)
 {
 	static unsigned int last_id;
 
-	*napi = (struct napi_struct){ .dev = dev, .poll = poll, .weight = weight, .napi_id = ++last_id, .added = true };
+	*napi = (struct napi_struct){ .dev = dev, .poll = poll, .weight = weight, .napi_id = ++last_id, .added = true,
+				       .sends = sends };
 	INIT_LIST_HEAD(&napi->entry);
 }
 
@@ -282,17 +284,17 @@ bool napi_if_scheduled_mark_missed(struct napi_struct *napi)
 	return napi->scheduled;
 }
 
-static void run_poll(struct napi_struct *napi)
+static void run_poll(struct napi_struct *napi, int budget)
 {
 	int work;
 
 	list_del_init(&napi->entry);
 	local_bh_disable();
-	work = napi->poll(napi, napi->weight);
+	work = napi->poll(napi, budget);
 	local_bh_enable();
-	BUG_ON(work > napi->weight);
+	BUG_ON(work > budget);
 	/* A full budget asks for another turn. The poll itself completed otherwise. */
-	if (work == napi->weight && napi->scheduled && list_empty(&napi->entry))
+	if (work == budget && napi->scheduled && list_empty(&napi->entry))
 		list_add_tail(&napi->entry, &polls);
 }
 
@@ -302,8 +304,24 @@ void napi_synchronize(const struct napi_struct *napi)
 	while (napi->scheduled) {
 		/* Another part of the driver owns the poll and would never let go. */
 		BUG_ON(list_empty(&napi->entry));
-		run_poll((struct napi_struct *)napi);
+		run_poll((struct napi_struct *)napi, napi->weight);
 	}
+}
+
+/* The next poll. False when none is left but those whose frames the native side has no room for. */
+static bool run_next_poll(void)
+{
+	for (struct list_head *at = polls.next; at != &polls; at = at->next) {
+		struct napi_struct *napi = list_entry(at, struct napi_struct, entry);
+		/* One that only collects sent frames needs no room. */
+		const int budget = napi->sends ? napi->weight : ll_net_budget(napi->weight);
+
+		if (budget) {
+			run_poll(napi, budget);
+			return true;
+		}
+	}
+	return false;
 }
 
 bool ll_exec_soft(void)
@@ -312,8 +330,8 @@ bool ll_exec_soft(void)
 
 	while (turns && run_timer())
 		--turns;
-	for (; turns && !list_empty(&polls); --turns)
-		run_poll(list_first_entry(&polls, struct napi_struct, entry));
+	while (turns && run_next_poll())
+		--turns;
 	return turns != 0;
 }
 
@@ -334,12 +352,12 @@ bool ll_exec_run(void)
 	BUG_ON(bh_off || spinning);
 	while (turns && run_timer())
 		--turns;
-	while (turns && (!list_empty(&polls) || !list_empty(&works))) {
-		--turns;
-		if (!list_empty(&polls))
-			run_poll(list_first_entry(&polls, struct napi_struct, entry));
-		else
+	for (; turns; --turns) {
+		if (!run_next_poll()) {
+			if (list_empty(&works))
+				break;
 			run_work(list_first_entry(&works, struct work_struct, entry));
+		}
 		BUG_ON(bh_off || spinning || ll_rtnl.taken);
 	}
 	return turns != 0;

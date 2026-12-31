@@ -64,6 +64,11 @@ bool ll_net_send(void);
 /* Frames wait for the driver to start its queue. */
 bool ll_net_waiting(void);
 void ll_net_publish(u64 config);
+/*
+ * How many frames a poll may hand over now, at most its weight. Zero while the native side has
+ * not taken the last ones, so that the rest waits in the card.
+ */
+int ll_net_budget(int weight);
 
 /*
  * main.c: one operation of the exchange. The first returns the status and leaves the answer in

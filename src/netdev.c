@@ -284,6 +284,25 @@ void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
 	kfree_skb(skb);
 }
 
+int ll_net_budget(int weight)
+{
+	static bool full;
+	static unsigned long since;
+	const ll_frames *ring = &ll_shared->rx;
+	const u32 used = ring->tail - __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+
+	if (used < LL_NET_COUNT) {
+		full = false;
+		return min_t(int, weight, LL_NET_COUNT - used);
+	}
+	if (!full) {
+		full = true;
+		since = jiffies;
+	}
+	/* Nobody listens any more. A poll also finds sent frames, so it goes on and loses the received ones. */
+	return jiffies - since < 10 ? 0 : weight;
+}
+
 void ll_net_publish(u64 config)
 {
 	ll_net_link *link = &ll_shared->link;
