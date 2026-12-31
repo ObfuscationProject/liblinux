@@ -10,51 +10,7 @@
 #define LL_SYNC_H
 
 #include "base.h"
-
-struct list_head {
-	struct list_head *next, *prev;
-};
-
-#define LIST_HEAD_INIT(name) { &(name), &(name) }
-static inline void INIT_LIST_HEAD(struct list_head *list)
-{
-	list->next = list->prev = list;
-}
-static inline bool list_empty(const struct list_head *list)
-{
-	return list->next == list;
-}
-static inline void list_add(struct list_head *entry, struct list_head *list)
-{
-	entry->prev = list;
-	entry->next = list->next;
-	list->next->prev = entry;
-	list->next = entry;
-}
-static inline void list_add_tail(struct list_head *entry, struct list_head *list)
-{
-	entry->prev = list->prev;
-	entry->next = list;
-	list->prev->next = entry;
-	list->prev = entry;
-}
-static inline void list_del_init(struct list_head *entry)
-{
-	entry->prev->next = entry->next;
-	entry->next->prev = entry->prev;
-	INIT_LIST_HEAD(entry);
-}
-#define list_entry(pointer, type, member) container_of(pointer, type, member)
-#define list_first_entry(list, type, member) list_entry((list)->next, type, member)
-
-struct hlist_node {
-	struct hlist_node *next, **pprev;
-};
-struct hlist_head {
-	struct hlist_node *first;
-};
-#define hlist_entry_safe(pointer, type, member) \
-	({ __auto_type node_ = (pointer); node_ ? container_of(node_, type, member) : NULL; })
+#include "list.h"
 
 typedef struct {
 	int counter;

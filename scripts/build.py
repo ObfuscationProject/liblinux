@@ -167,20 +167,27 @@ def host(args: argparse.Namespace, name: str) -> tuple[Path, list[str]]:
             ["-g", "-O1", *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else [])])
 
 
-def test_threads(args: argparse.Namespace) -> None:
-    """The part of the runtime that runs things, without a driver."""
-    out, flags = host(args, "threads")
+# Tests of a part of the runtime without a driver, and the files that they need.
+PARTS = {
+    "threads": ("exec", "thread", "memory", "text", "time"),
+    "tables": ("list", "tree", "idr", "memory", "text"),
+}
+
+
+def test_part(args: argparse.Namespace, name: str) -> None:
+    out, flags = host(args, name)
     out.mkdir(parents=True, exist_ok=True)
-    files = [ROOT / "src" / f"{name}.c" for name in ("exec", "thread", "memory", "text", "time")]
+    files = [ROOT / "src" / f"{part}.c" for part in PARTS[name]]
     subprocess.run([args.cc, *COMMON, *flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE", "-I", ROOT / "include",
-                    "-I", ROOT / "exchange", "-I", ROOT / "src", *files, ROOT / "tests" / "threads.c", "-o", out / "test"],
+                    "-I", ROOT / "exchange", "-I", ROOT / "src", *files, ROOT / "tests" / f"{name}.c", "-o", out / "test"],
                    check=True)
     subprocess.run([out / "test"], check=True, timeout=60)
 
 
 def test(args: argparse.Namespace) -> None:
     if args.driver is None:
-        test_threads(args)
+        for name in PARTS:
+            test_part(args, name)
     tree = unpack(args.archives, args.build / "linux")
     for driver, about in PIN["drivers"].items():
         if args.driver not in (None, driver):
