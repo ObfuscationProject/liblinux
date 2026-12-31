@@ -397,6 +397,7 @@ static void flush_own(void)
     idle(2);
 }
 
+#ifndef __SANITIZE_ADDRESS__
 static unsigned deep(unsigned depth)
 {
     volatile char room[200];
@@ -425,6 +426,7 @@ static void overflow(void)
     kfree(below);
     idle(2);
 }
+#endif
 
 static void mistake(void (*make)(void), const char* reason)
 {
