@@ -336,9 +336,11 @@ static bool run(const char* test, Step* step, size_t pages)
                               .generation = GENERATION, .device = DEVICE, .page_size = LL_PAGE,
                               .tick_ns = LL_TICK_NS, .slots = LL_SLOTS, .arena_pages = (ll_u32)pages};
     free(heap);
-    heap = aligned_alloc(LL_PCI_RUN, pages * LL_PAGE);
+    // The last run may be only partly granted.
+    const size_t count = (pages * LL_PAGE + LL_PCI_RUN - 1) / LL_PCI_RUN;
+    heap = aligned_alloc(LL_PCI_RUN, count * LL_PCI_RUN);
     memset(heap, 0xa5, pages * LL_PAGE);
-    for (size_t i = 0; i < pages / 16; ++i)
+    for (size_t i = 0; i < count; ++i)
         runs[i] = BUS + (uintptr_t)heap + i * LL_PCI_RUN;
     if (setjmp(ended))
         return false;
