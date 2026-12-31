@@ -1,0 +1,69 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Hosted tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: archives
+          key: linux-${{ hashFiles('linux.json') }}
+      - run: python3 scripts/build.py test
+      - run: python3 scripts/build.py test --sanitize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: archives
+          retention-days: 1
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TOOLCHAIN: 0.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: archives
+      - name: Install the pinned toolchain
+        run: |
+          name=systoolchain-$TOOLCHAIN-linux-x86_64-${{ matrix.arch }}-elf.tar.xz
+          gh release download "v$TOOLCHAIN" --repo ObfuscationProject/SysToolchain --pattern "$name"
+          python3 - "$name" ${{ matrix.arch }} <<'PY'
+          import hashlib, sys
+          pins = {"x86_64": "f943e8511f05cd6801efaec373b005e8c535bbad786035c74df0c05bdd8272a4",
+                  "aarch64": "da5d957f67d3cbeac6851f400f30d5e64903681218f5bd2b6519b64a5a40d7df"}
+          with open(sys.argv[1], "rb") as stream:
+              if hashlib.file_digest(stream, "sha256").hexdigest() != pins[sys.argv[2]]:
+                  sys.exit("the toolchain does not match its pin")
+          PY
+          mkdir "$RUNNER_TEMP/tc" && tar -xf "$name" -C "$RUNNER_TEMP/tc"
+      - name: Build without undefined names
+        run: >-
+          python3 scripts/build.py image --arch ${{ matrix.arch }} --prefix "$RUNNER_TEMP/tc/bin/${{ matrix.arch }}-elf-"

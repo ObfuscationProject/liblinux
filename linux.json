@@ -1,0 +1,12 @@
+{
+  "version": "6.18.68",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.xz",
+  "sha256": "9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b",
+  "files": {
+    "drivers/net/virtio_net.c": "d570fafbef3e21b1c9a3d9ff8c133957495c05fc084628ede2e0ba09144e55c7",
+    "include/uapi/linux/virtio_net.h": "44745f0d08b304a37ee2aa07b34e273c980d05b77c5f505a3e42570a7cb2e280",
+    "include/uapi/linux/virtio_ids.h": "e9957fd3ce022c978b4d06e6e222e74d9cb4697d17cda4001608b635c9516c0f",
+    "include/uapi/linux/virtio_config.h": "00291a2835f3011b420077c8bddb5bfacfc65b982a8c85e29d5574dee8913ebd",
+    "include/uapi/linux/virtio_types.h": "3a6bf6debdb7873b234ca57693a61a77b6b43c68b90d60bfc14ae5fcce5d6d09"
+  }
+}
