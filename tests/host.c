@@ -240,7 +240,8 @@ static bool run(const char* test, Step* step, size_t heap)
     got_count = give_count = 0;
     wire.header = (ll_header){.magic = LL_MAGIC, .major = LL_MAJOR, .minor = LL_NET_MINOR, .size = sizeof(ll_exchange),
                               .target = LL_X86_64, .offered = LL_SPLIT_NET, .required = LL_SPLIT_NET, .generation = 7,
-                              .device = 9, .page_size = LL_PAGE, .tick_ns = LL_TICK_NS, .slots = LL_SLOTS};
+                              .device = 9, .page_size = LL_PAGE, .tick_ns = LL_TICK_NS, .slots = LL_SLOTS,
+                              .arena_pages = LL_HEAP_PAGES};
     free(memory);
     memory = malloc(heap);
     memset(memory, 0xa5, heap);

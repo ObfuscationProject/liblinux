@@ -133,3 +133,16 @@ void ll_main(ll_exchange *exchange, ll_net *net, void *heap, size_t heap_size)
 	(void)ll_exec_run();
 	ll_log("stopped with %zu bytes in use", ll_heap_used());
 }
+
+#ifndef LL_HOST
+/* The supervisor enters here with a fresh stack. */
+void ll_entry(void);
+void ll_entry(void)
+{
+	ll_message reply;
+
+	ll_main((ll_exchange *)LL_SHARED_BASE, (ll_net *)LL_NET_BASE, (void *)LL_HEAP_BASE, LL_HEAP_PAGES * LL_PAGE);
+	(void)try_call(LL_STOP, ll_device, 0, 0, &reply);
+	__builtin_trap();
+}
+#endif

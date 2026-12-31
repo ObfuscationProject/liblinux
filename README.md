@@ -6,8 +6,7 @@ run unmodified Linux drivers in a domain of their own: private page tables, one 
 watchdog, and an exchange of messages as the only connection to the kernel.
 
 **State:** the first driver, `drivers/net/virtio_net.c` of Linux 6.18.68, compiles unchanged for
-x86_64 and aarch64 and carries traffic in the hosted tests. It does not run in the kernel yet:
-the kernel's loader takes only small test images so far.
+x86_64 and aarch64 and carries traffic in the hosted tests.
 
 | Path | Contents |
 | --- | --- |
@@ -27,6 +26,9 @@ once and checks.
 python3 scripts/build.py test
 python3 scripts/build.py image --arch x86_64 --prefix /opt/tc/x86_64-elf/bin/x86_64-elf-
 ```
+
+The second command writes `build/x86_64/virtio_net.elf`. A kernel built with
+`--liblinux=y --liblinux_driver=FILE` runs it.
 
 ## How it works
 

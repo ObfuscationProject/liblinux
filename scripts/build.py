@@ -99,18 +99,20 @@ def test(args: argparse.Namespace) -> None:
 
 
 def image(args: argparse.Namespace) -> None:
-    """The driver and the runtime as one object without undefined names."""
+    """The driver and the runtime as one image that the kernel's domain loader admits."""
     tree = unpack(args.archives, args.build / "linux")
     out = args.build / args.arch
-    objects = compile_all(args.prefix + "gcc", ["-O2", "-fPIC", "-fvisibility=hidden", "-fno-stack-protector",
-                                               "-fno-asynchronous-unwind-tables", *TARGETS[args.arch]], tree, out)
-    whole = out / "driver.o"
-    subprocess.run([args.prefix + "ld", "-r", "-o", whole, *objects], check=True)
-    names = subprocess.run([args.prefix + "nm", "-u", whole], check=True, capture_output=True, text=True).stdout.split()
-    undefined = sorted(set(names) - {"U", "_GLOBAL_OFFSET_TABLE_"})
-    if undefined:
-        raise ValueError("undefined: " + " ".join(undefined))
-    print(f"liblinux image={args.arch} undefined=0 object={whole}")
+    objects = compile_all(args.prefix + "gcc", ["-O2", "-fno-pic", "-fno-pie", "-fno-stack-protector",
+                                               "-fno-asynchronous-unwind-tables", "-ffunction-sections",
+                                               "-fdata-sections", *TARGETS[args.arch]], tree, out)
+    program = out / f"{Path(DRIVER).stem}.elf"
+    link = [args.prefix + "ld", "-static", "--no-undefined", "--gc-sections", "--build-id=none", "-z", "noexecstack",
+            "-z", "max-page-size=4096", "-T", ROOT / "exchange/liblinux/program.ld"]
+    # The first has the names for a debugger, the second is what the kernel loads.
+    subprocess.run([*link, "-o", program.with_suffix(".debug"), *objects], check=True)
+    subprocess.run([*link, "-s", "-o", program, *objects], check=True)
+    data = program.read_bytes()
+    print(f"liblinux image={args.arch} bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} file={program}")
 
 
 def main() -> None:
