@@ -312,6 +312,7 @@ void kthread_init_work(struct kthread_work *work, void (*func)(struct kthread_wo
 #define sched_set_fifo(task) ((void)(task))
 
 #define DUMP_PREFIX_NONE 0
+#define DUMP_PREFIX_ADDRESS 1
 #define DUMP_PREFIX_OFFSET 2
 void print_hex_dump(const char *level, const char *prefix, int prefix_type, int row, int group, const void *memory,
 		    size_t size, bool ascii);

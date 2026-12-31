@@ -84,16 +84,17 @@ static inline bool ida_is_empty(const struct ida *ida)
 
 struct xarray {
 	struct ll_index index;
-	unsigned int first;
+	unsigned int flags;
 };
 struct xa_limit {
 	u32 max, min;
 };
 #define XA_LIMIT(low, high) ((struct xa_limit){ .min = (low), .max = (high) })
 #define xa_limit_32b XA_LIMIT(0, ~0u)
-#define XA_FLAGS_ALLOC 0u
-/* Gives out no zero. */
-#define XA_FLAGS_ALLOC1 1u
+/* It gives out numbers. One that holds no pointer stays taken until it is erased. */
+#define XA_FLAGS_ALLOC 1u
+/* The same without the number zero. */
+#define XA_FLAGS_ALLOC1 3u
 #define DEFINE_XARRAY_FLAGS(name, flags) struct xarray name = { { NULL, 0 }, flags }
 #define DEFINE_XARRAY(name) DEFINE_XARRAY_FLAGS(name, 0)
 #define DEFINE_XARRAY_ALLOC(name) DEFINE_XARRAY_FLAGS(name, XA_FLAGS_ALLOC)
@@ -113,8 +114,8 @@ static inline int xa_err(const void *entry)
 {
 	return IS_ERR(entry) ? (int)PTR_ERR(entry) : 0;
 }
-#define xa_load(xa, at) ll_index_load(&(xa)->index, at)
-#define xa_erase(xa, at) ll_index_erase(&(xa)->index, at)
+void *xa_load(const struct xarray *xa, unsigned long at);
+void *xa_erase(struct xarray *xa, unsigned long at);
 /* The entry that was there, or an error. */
 void *xa_store(struct xarray *xa, unsigned long at, void *entry, gfp_t flags);
 int xa_alloc(struct xarray *xa, u32 *id, void *entry, struct xa_limit limit, gfp_t flags);

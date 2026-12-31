@@ -39,10 +39,6 @@ void put_device(struct device *dev);
 int dev_set_name(struct device *dev, const char *format, ...) __printf(2, 3);
 #define device_is_registered(dev) ((dev)->registered)
 #define device_attach(dev) ((void)(dev), 0)
-/* Called in the opposite order when the device goes away, or by devm_release_action. */
-int devm_add_action(struct device *dev, void (*action)(void *data), void *data);
-int devm_add_action_or_reset(struct device *dev, void (*action)(void *data), void *data);
-void devm_release_action(struct device *dev, void (*action)(void *data), void *data);
 #define devm_kmalloc(dev, size, flags) devm_kzalloc(dev, size, flags)
 
 struct device_attribute {
@@ -73,7 +69,8 @@ enum kobject_action {
 	KOBJ_REMOVE,
 	KOBJ_CHANGE,
 };
-/* The texts of an event, up to NULL. The supervisor learns that something changed. */
+/* The texts of an event, up to NULL. */
+void ll_device_changed(char *const texts[]);
 int kobject_uevent_env(struct kobject *object, enum kobject_action action, char *texts[]);
 #define kobj_to_dev(object) container_of(object, struct device, kobj)
 

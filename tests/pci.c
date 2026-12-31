@@ -1,38 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Runs an unmodified driver of a PCI card on the runtime in a process. This file plays the supervisor
-// and the peer at the other end of the cable. CARD names the model of the card.
-#include "liblinux/pci.h"
-#include <setjmp.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
+// Runs an unmodified driver of a PCI network card on the runtime in a process. This file plays the native
+// side of the supervisor and the peer at the other end of the cable.
+#include "machine.h"
 
-void ll_main(ll_exchange* exchange, ll_net* net, void* heap, size_t heap_size);
-size_t ll_heap_used(void);
-
-#define CHECK(condition) \
-    do \
-        if (!(condition)) \
-        { \
-            fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__, name, #condition); \
-            exit(1); \
-        } \
-    while (0)
-
-static const char* name;
-static ll_exchange wire;
 static ll_net net;
 static const ll_u8 mac[6] = {0x52, 0x54, 0, 0x12, 0x34, 0x56};
-enum
-{
-    WINDOW = 128 << 10, // more than any BAR of a model
-    DEVICE = 9,
-    GENERATION = 7,
-};
 
 // The peer's side of a test, called at every wait. Zero ends the domain with an orderly stop.
 typedef int Step(unsigned turn);
@@ -47,28 +19,15 @@ typedef struct Frame
 static Frame got[64], give[64];
 static unsigned got_count, give_count;
 
-// What a test wants from the machine. The rest starts at zero for every run.
-static struct
-{
-    ll_u32 refused;    // vector kinds that the supervisor does not give
-    bool verbose, down; // no cable at the start
-    unsigned stop_at;  // the shutdown comes with this event instead of a step's answer
-} want;
-
+// Where a test is, and what it wants at the start.
 static struct
 {
     Step* step;
-    ll_u64 now, armed, sequence, event, finished;
-    unsigned waits, idle, slice, kind, vectors, coherent;
-    ll_u32 pending;
-    bool masked, line, told, attached, mapped[6], master;
-    struct
-    {
-        void* memory;
-        size_t size;
-    } block[32];
-    char last_log[128], reason[128];
-} d;
+    ll_u64 finished;
+    unsigned waits;
+    bool attached;
+} s;
+static bool down; // no cable
 
 // The cable as the tests move it, and a card that takes no more frames.
 static struct
@@ -76,293 +35,59 @@ static struct
     bool cable, stuck;
 } machine;
 
-static jmp_buf ended;
-static _Alignas(65536) unsigned char registers[6][WINDOW];
-static unsigned char* heap;
-static ll_u64 runs[LL_PCI_HEAP_PAGES / 16];
-
-const ll_u64* ll_host_runs(void)
-{
-    return runs;
-}
-
 ll_net_buffer* ll_host_dma(ll_u32 page)
 {
     (void)page;
     abort();
 }
 
-void ll_host_log(const char* line)
+static void* service_dma(ll_u64 address, size_t size)
 {
-    snprintf(d.last_log, sizeof(d.last_log), "%s", line);
-    if (want.verbose)
-        fprintf(stderr, "  %s\n", line);
-}
-
-_Noreturn void ll_host_end(const char* reason)
-{
-    snprintf(d.reason, sizeof(d.reason), "%s", reason);
-    longjmp(ended, 1);
-}
-
-// Bus addresses differ from pointers so that a mix of both is found.
-#define BUS 0x100000000000ull
-
-// The memory behind a transfer. Everything outside of what the domain owns is a mistake.
-static void* dma(ll_u64 address, size_t size)
-{
-    CHECK(d.master);
-    unsigned char* at = (unsigned char*)(uintptr_t)(address - BUS);
-    const size_t heap_size = wire.header.arena_pages * LL_PAGE;
-    if (at >= heap && at + size <= heap + heap_size)
-    {
-        CHECK((size_t)(at - heap) / LL_PCI_RUN == ((size_t)(at - heap) + size - 1) / LL_PCI_RUN);
-        return at;
-    }
-    for (unsigned i = 0; i < 32; ++i)
-        if (d.block[i].memory && at >= (unsigned char*)d.block[i].memory
-            && at + size <= (unsigned char*)d.block[i].memory + d.block[i].size)
-            return at;
-    CHECK(!"a transfer into memory of the domain");
+    (void)address, (void)size;
     return NULL;
 }
 
-/*
- * A model has card_power, card_config, card_bar (its size), card_get, card_put, card_transmit,
- * card_receive, card_cable (after a change) and, with a watchdog, card_resets. It fills got, empties give and sets
- * d.pending or d.line. KINDS are the interrupts it has.
- */
+// The card also has card_transmit, card_receive, card_cable (after a change) and, with a watchdog,
+// card_resets. It fills got and empties give.
 #include CARD
+static const ll_u32 card_kinds = KINDS;
 
-static unsigned bar_of(const volatile void* address, size_t* offset)
+static int service_turn(const ll_message* wait)
 {
-    const size_t at = (size_t)((const volatile unsigned char*)address - registers[0]);
-    CHECK(at < sizeof(registers));
-    *offset = at % WINDOW;
-    CHECK(d.mapped[at / WINDOW] && *offset < card_bar((unsigned)(at / WINDOW)));
-    return (unsigned)(at / WINDOW);
-}
-
-ll_u64 ll_host_read(const volatile void* address, unsigned width)
-{
-    size_t offset;
-    const unsigned bar = bar_of(address, &offset);
-    return card_get(bar, offset, width);
-}
-
-void ll_host_write(volatile void* address, ll_u64 value, unsigned width)
-{
-    size_t offset;
-    const unsigned bar = bar_of(address, &offset);
-    card_put(bar, offset, value, width);
-}
-
-static void coherent(ll_message* r)
-{
-    unsigned i = 0;
-    while (i < 32 && d.block[i].memory)
-        ++i;
-    CHECK(i < 32 && r->length && r->value > 0xffffffffull);
-    d.block[i].size = r->length;
-    d.block[i].memory = aligned_alloc(4096, (r->length + 4095ull) & ~4095ull);
-    memset(d.block[i].memory, 0, r->length);
-    ++d.coherent;
-    r->value = BUS + (uintptr_t)d.block[i].memory;
-    r->auxiliary = (uintptr_t)d.block[i].memory;
-}
-
-static void coherent_free(const ll_message* r)
-{
-    for (unsigned i = 0; i < 32; ++i)
-        if (d.block[i].memory && (uintptr_t)d.block[i].memory == r->value)
-        {
-            free(d.block[i].memory);
-            d.block[i].memory = NULL;
-            --d.coherent;
-            return;
-        }
-    CHECK(!"memory that the domain owns");
-}
-
-static void vectors(ll_message* r)
-{
-    if (!r->length)
-    {
-        d.kind = d.vectors = 0;
-        d.pending = 0;
-        return;
-    }
-    CHECK(!d.vectors && r->flags);
-    for (ll_u32 kind = LL_PCI_MSIX; kind; kind >>= 1)
-        if (r->flags & kind & ~want.refused & (KINDS))
-        {
-            d.kind = kind;
-            d.vectors = r->length = kind == LL_PCI_MSIX ? r->length : 1;
-            r->flags = kind;
-            d.masked = false;
-            return;
-        }
-    r->status = LL_UNSUPPORTED;
-}
-
-static void next_event(ll_message* event)
-{
-    // The line reaches the kernel only while it is open.
-    if (d.kind == LL_PCI_INTX && d.line && !d.masked)
-    {
-        d.pending |= 1;
-        d.masked = true;
-    }
-    event->operation = d.pending ? LL_IRQ : net.tx.head != net.tx.tail && d.attached ? LL_NET_WAKE : LL_TIMER;
-    event->auxiliary = d.pending;
-    d.pending = 0;
-    if (event->operation == LL_TIMER)
-        d.now += d.armed;
-}
-
-static void wait_for_event(const ll_message* r)
-{
-    ll_message event = {.size = sizeof(event), .generation = GENERATION, .handle = DEVICE};
-    CHECK(d.armed && r->value >= d.finished && net.tx.head == net.tx.tail);
-    d.finished = r->value;
-    d.slice = 0;
-    d.attached |= net.link.generation == GENERATION;
+    CHECK(wait->value >= s.finished && net.tx.head == net.tx.tail);
+    s.finished = wait->value;
+    s.attached |= net.link.generation == GENERATION;
     // Frames move only once the driver has said that it is there.
-    const int more = d.attached && !d.told ? d.step(d.waits++) : ++d.idle < 10000;
+    const int more = s.attached && !d.told ? s.step(s.waits++) : ++d.idle < 10000;
     CHECK(d.idle < 10000);
     card_transmit();
     card_receive();
-    next_event(&event);
-    if (!d.told && (want.stop_at ? d.event + 1 == want.stop_at : !more))
-    {
-        event.operation = LL_SHUTDOWN;
-        event.auxiliary = 0;
-        d.told = true;
-    }
-    d.armed = 0;
-    event.sequence = ++d.event;
-    event.value = d.now;
-    CHECK(ll_put(&wire.events, &event) == 1);
+    return more;
 }
 
-void ll_host_enter(void)
+static bool service_event(ll_message* event)
 {
-    ll_message r;
-    CHECK(ll_get(&wire.commands, &r) == 1);
-    CHECK(r.size == sizeof(r) && r.generation == GENERATION && r.sequence == ++d.sequence && !r.status);
-    CHECK(r.handle == DEVICE && !r.auxiliary && !r.reserved);
-    CHECK(++d.slice <= 1024 || r.operation == LL_ABORT);
-    switch (r.operation)
-    {
-        case LL_HELLO:
-            CHECK(d.sequence == 1);
-            break;
-        case LL_CLOCK:
-            r.value = d.now * LL_TICK_NS + d.sequence * 20000;
-            r.auxiliary = 0;
-            break;
-        case LL_PCI_BAR:
-            CHECK(r.offset < 6);
-            r.value = 0xfe000000 + (ll_u64)r.offset * WINDOW;
-            r.auxiliary = card_bar(r.offset);
-            if (!r.auxiliary)
-                r.status = LL_UNSUPPORTED;
-            break;
-        case LL_PCI_CONFIG:
-            CHECK(r.length == 1 || r.length == 2 || r.length == 4);
-            CHECK(!(r.offset % r.length) && r.offset + r.length <= 4096);
-            if (!r.flags)
-                r.value = card_config(r.offset) >> (8 * (r.offset & 3)) & (0xffffffffu >> (32 - 8 * r.length));
-            break;
-        case LL_PCI_MAP:
-            CHECK(r.offset < 6 && !r.value && r.length && r.length == card_bar(r.offset) && !d.mapped[r.offset]);
-            d.mapped[r.offset] = true;
-            r.value = (uintptr_t)registers[r.offset];
-            break;
-        case LL_PCI_UNMAP:
-        {
-            const size_t bar = (size_t)(r.value - (uintptr_t)registers) / WINDOW;
-            CHECK(bar < 6 && r.value == (uintptr_t)registers[bar] && d.mapped[bar]);
-            d.mapped[bar] = false;
-        }
-            break;
-        case LL_PCI_COHERENT:
-            coherent(&r);
-            break;
-        case LL_PCI_COHERENT_FREE:
-            coherent_free(&r);
-            break;
-        case LL_PCI_VECTORS:
-            vectors(&r);
-            break;
-        case LL_PCI_MASK:
-            CHECK(r.offset < d.vectors && r.flags <= 1);
-            d.masked = r.flags;
-            break;
-        case LL_PCI_MASTER:
-            d.master = r.flags;
-            break;
-        case LL_ARM:
-            CHECK(!d.armed && r.value && r.value <= 50);
-            d.armed = r.value;
-            break;
-        case LL_WAIT:
-            wait_for_event(&r);
-            break;
-        case LL_ABORT:
-            return;
-        default:
-            CHECK(!"known operation");
-    }
-    CHECK(ll_put(&wire.replies, &r) == 1);
-}
-
-// True after an orderly stop, false when the domain ended itself.
-static bool run(const char* test, Step* step, size_t pages)
-{
-    name = test;
-    for (unsigned i = 0; i < 32; ++i)
-        free(d.block[i].memory);
-    memset(&d, 0, sizeof(d));
-    d.step = step;
-    memset(&wire, 0, sizeof(wire));
-    memset(&net, 0, sizeof(net));
-    machine.cable = !want.down;
-    machine.stuck = false;
-    got_count = give_count = 0;
-    card_power();
-    wire.header = (ll_header){.magic = LL_MAGIC, .major = LL_MAJOR, .minor = LL_PCI_MINOR, .size = sizeof(ll_exchange),
-                              .target = LL_X86_64, .offered = LL_PCI | LL_ETHERNET, .required = LL_PCI | LL_ETHERNET,
-                              .generation = GENERATION, .device = DEVICE, .page_size = LL_PAGE,
-                              .tick_ns = LL_TICK_NS, .slots = LL_SLOTS, .arena_pages = (ll_u32)pages};
-    free(heap);
-    // The last run may be only partly granted.
-    const size_t count = (pages * LL_PAGE + LL_PCI_RUN - 1) / LL_PCI_RUN;
-    heap = aligned_alloc(LL_PCI_RUN, count * LL_PCI_RUN);
-    memset(heap, 0xa5, pages * LL_PAGE);
-    for (size_t i = 0; i < count; ++i)
-        runs[i] = BUS + (uintptr_t)heap + i * LL_PCI_RUN;
-    if (setjmp(ended))
+    if (net.tx.head == net.tx.tail || !s.attached)
         return false;
-    ll_main(&wire, &net, heap, pages * LL_PAGE);
-    // The driver gave everything back.
-    CHECK(!ll_heap_used() && !d.coherent && !d.vectors && !d.master);
-    for (unsigned i = 0; i < 6; ++i)
-        CHECK(!d.mapped[i]);
+    event->operation = LL_NET_WAKE;
     return true;
 }
 
-// A driver that is ended in the middle leaves its variables as they are. The next run needs a new process.
-static bool run_alone(const char* test, Step* step, size_t pages)
+static bool service_call(ll_message* r)
 {
-    int status;
-    fflush(NULL);
-    const pid_t child = fork();
-    if (!child)
-        _exit(run(test, step, pages) ? 0 : 2);
-    name = test;
-    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) != 1);
-    return !WEXITSTATUS(status);
+    (void)r;
+    return false;
+}
+
+static bool run(const char* test, void* step, size_t pages)
+{
+    memset(&s, 0, sizeof(s));
+    s.step = (Step*)step;
+    memset(&net, 0, sizeof(net));
+    machine.cable = !down;
+    machine.stuck = false;
+    got_count = give_count = 0;
+    return run_domain(test, &net, LL_ETHERNET, LL_PCI_MINOR, pages);
 }
 
 static unsigned random_state = 1;
@@ -440,8 +165,8 @@ static int traffic(unsigned turn)
     }
     linked += !linked ? turn + 1 : 0;
     if (turn >= TURNS)
-        return sent != arrived || taken != offered || d.finished != sent;
-    const unsigned busy = sent - (unsigned)d.finished;
+        return sent != arrived || taken != offered || s.finished != sent;
+    const unsigned busy = sent - (unsigned)s.finished;
     CHECK(busy <= 8);
     for (unsigned i = next_random() % (9 - busy); i; --i, ++sent)
     {
@@ -512,7 +237,7 @@ static int cable(unsigned turn)
             since = 1; // the one that got through
             break;
         case 3:
-            if (!link_is(false) || d.finished != since + 6)
+            if (!link_is(false) || s.finished != since + 6)
                 return 1;
             CHECK(!got_count);
             machine.cable = true;
@@ -546,7 +271,7 @@ static int stuck(unsigned turn)
             machine.stuck = false;
             break;
         case 2:
-            if (!net.link.up || d.finished < 8)
+            if (!net.link.up || s.finished < 8)
                 return 1;
             native_sends(300, 3);
             break;
@@ -658,8 +383,8 @@ static int both_ways(unsigned turn)
     if (!net.link.up)
         return 1;
     if (begun >= 2000)
-        return d.finished != begun;
-    for (; begun - d.finished < 8; ++begun)
+        return s.finished != begun;
+    for (; begun - s.finished < 8; ++begun)
         native_sends(1514, begun);
     while (give_count < 8)
         peer_sends(1514, give_count);
@@ -681,9 +406,9 @@ int main(int argc, char** argv)
     if ((KINDS)&LL_PCI_MSI)
         test_traffic("traffic with MSI", LL_PCI_MSIX);
     test_traffic("traffic with a line", LL_PCI_MSIX | LL_PCI_MSI);
-    want.down = true;
+    down = true;
     CHECK(run("cable", cable, 1024));
-    want.down = false;
+    down = false;
 #ifndef NO_WATCHDOG
     CHECK(run("stuck card", stuck, 1024));
 #endif
@@ -699,7 +424,7 @@ int main(int argc, char** argv)
     // Too little memory: either an orderly end by the runtime, or a driver that works with less.
     unsigned refused = 0;
     for (size_t pages = 2; pages <= 512; pages += pages < 16 ? 2 : 16)
-        refused += !run_alone("little memory", both_ways, pages);
+        refused += !alone(run, "little memory", both_ways, pages);
     CHECK(refused > 0 && refused < 15);
     printf("liblinux scope=hosted driver=" DRIVER " traffic=pass kinds=%u cable=pass flood=pass backlog=pass stop=pass "
            "memory=pass\n", (unsigned)(KINDS));

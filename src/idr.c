@@ -268,19 +268,29 @@ void ida_free(struct ida *ida, unsigned int id)
 	WARN_ON(!ll_index_erase(&ida->index, id));
 }
 
+void *xa_load(const struct xarray *xa, unsigned long at)
+{
+	return outside(ll_index_load(&xa->index, at));
+}
+
+void *xa_erase(struct xarray *xa, unsigned long at)
+{
+	return outside(ll_index_erase(&xa->index, at));
+}
+
 void *xa_store(struct xarray *xa, unsigned long at, void *entry, gfp_t flags)
 {
 	void *const old = xa_load(xa, at);
 
 	(void)flags;
-	if (!entry)
+	if (!entry && !(xa->flags & XA_FLAGS_ALLOC))
 		return xa_erase(xa, at);
-	return ll_index_store(&xa->index, at, entry) ? ERR_PTR(-ENOMEM) : old;
+	return ll_index_store(&xa->index, at, inside(entry)) ? ERR_PTR(-ENOMEM) : old;
 }
 
 int xa_alloc(struct xarray *xa, u32 *id, void *entry, struct xa_limit limit, gfp_t flags)
 {
-	const long found = take(&xa->index, max(limit.min, xa->first), limit.max, entry);
+	const long found = take(&xa->index, max(limit.min, xa->flags >> 1), limit.max, inside(entry));
 
 	(void)flags;
 	if (found < 0)
@@ -291,5 +301,11 @@ int xa_alloc(struct xarray *xa, u32 *id, void *entry, struct xa_limit limit, gfp
 
 void *ll_xa_next(struct xarray *xa, unsigned long *at)
 {
-	return ll_index_next(&xa->index, at) ? xa_load(xa, *at) : NULL;
+	for (; ll_index_next(&xa->index, at); ++*at) {
+		void *const entry = xa_load(xa, *at);
+
+		if (entry)
+			return entry;
+	}
+	return NULL;
 }

@@ -26,6 +26,11 @@ void ll_panic(const char* reason)
     exit(1);
 }
 
+void ll_service_log(const char* line)
+{
+    (void)line;
+}
+
 void ll_host_log(const char* line)
 {
     printf("%s\n", line);
@@ -36,7 +41,6 @@ void ll_refuse(const char* text)
     ll_panic(text);
 }
 
-ll_net* ll_shared;
 static u32 seed = 1;
 
 static u32 random_below(u32 limit)
@@ -237,7 +241,13 @@ static void numbers(void)
         if (++seen == 2)
             break;
     }
-    CHECK(seen == 2 && xa_erase(&xa, ~0ul) == &there[0] && xa_store(&xa, 1, NULL, 0) == &there[1] && xa_empty(&xa));
+    CHECK(seen == 2 && xa_erase(&xa, ~0ul) == &there[0]);
+    // A number that was given out stays taken without a pointer, until it is erased.
+    CHECK(xa_store(&xa, 1, NULL, 0) == &there[1] && !xa_load(&xa, 1) && !xa_empty(&xa));
+    CHECK(xa_alloc(&xa, &name, NULL, xa_limit_32b, GFP_KERNEL) == 0 && name == 2 && !xa_load(&xa, 2));
+    xa_for_each(&xa, at, found)
+        CHECK(!"an entry without a pointer");
+    CHECK(!xa_erase(&xa, 1) && !xa_erase(&xa, 2) && xa_empty(&xa));
     CHECK(!ll_heap_used());
 }
 

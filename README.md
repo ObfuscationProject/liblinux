@@ -5,24 +5,25 @@ driver calls. It lets [ObfuscationKernel](https://github.com/ObfuscationProject/
 run unmodified Linux drivers in a domain of their own: private page tables, one stack, a
 watchdog, and an exchange of messages as the only connection to the kernel.
 
-**State:** two drivers of Linux 6.18.68 compile unchanged for x86_64 and aarch64 and carry traffic
-in the hosted tests and in ObfuscationKernel under QEMU:
+**State:** three drivers of Linux 6.18.68 compile unchanged for x86_64 and aarch64 and pass the
+hosted tests. The network drivers also carry traffic in ObfuscationKernel under QEMU:
 
 | Driver | Device | How it reaches the device |
 | --- | --- | --- |
 | `drivers/net/virtio_net.c`, package `virtio_net` | virtio network device | The supervisor owns the rings |
 | The same file, package `virtio_net_pci` | virtio network device on PCI | The runtime owns the PCI function and the rings |
 | `drivers/net/ethernet/intel/e1000e/` | Intel gigabit cards, tested with QEMU's 82574L | The driver programs the PCI function itself |
+| `drivers/gpu/drm/virtio/` with Linux's graphics core and `dma-buf` | virtio graphics device on PCI | As `virtio_net_pci`. The kernel does not serve it yet |
 
-Real network cards have not been tried.
+Real cards have not been tried.
 
 | Path | Contents |
 | --- | --- |
-| `include/ll/` | The interfaces, grouped by subject: execution, threads, memory, packets, network devices, PCI, virtio |
+| `include/ll/` | The interfaces, grouped by subject: execution, threads, memory, packets, network devices, files, buffers, PCI, virtio |
 | `include/linux/`, `include/net/` and others | The names under which drivers include them |
-| `src/` | The runtime. An image has one bus: `virtio.c` (queues of the supervisor), `pci.c`, or `virtio_pci.c` on top of `pci.c` |
+| `src/` | The runtime. An image has one bus: `virtio.c` (queues of the supervisor), `pci.c`, or `virtio_pci.c` on top of `pci.c`. It has one service: `netdev.c` or `graphics.c` |
 | `exchange/liblinux/` | The kernel's exchange headers, copied from its SDK |
-| `tests/` | Models of the supervisor, the device and the peer that run a driver in a process. `card_*.h` are the cards for `pci.c`. `threads.c` needs no driver |
+| `tests/` | Models of the supervisor, the device and the peer or the programs that run a driver in a process. `machine.h` is the PCI part of the supervisor, `card_*.h` are the cards. `threads.c`, `tables.c` and `words.c` need no driver |
 | `linux.json` | The pinned Linux release, the drivers and the files taken from it |
 
 ## Build and test
@@ -55,6 +56,12 @@ Package and kernel must be built with the same version of the headers in `exchan
   whose bus addresses it publishes, and keeps the configuration header, the interrupt routing
   and the reset. Without an IOMMU nothing stops a wrong bus address, so such a driver needs the
   same trust as the kernel.
+- **A graphics driver serves files.** The supervisor sends each `open`, `ioctl`, `read`, `poll` or
+  `mmap` of a program as a request, and a thread of its own answers it. Memory of the program is
+  reached by calls that belong to such a request. Buffers are sets of pages that the supervisor
+  owns. It maps them into programs itself, so that no page fault comes here.
+- **The native desktop is a client of the graphics core.** `screen.c` keeps one buffer in the mode
+  that the screen prefers. The supervisor draws into it and says which part is new.
 - **Sleeping lets others run.** While one part of the driver waits for two milliseconds or more,
   everything else goes on. When all threads sleep in the middle of some work, another one starts.
 - **No pretended success.** A function that the offered features make unreachable ends the
@@ -66,8 +73,9 @@ Package and kernel must be built with the same version of the headers in `exchan
 
 Everything in this repository is MIT. It was written from the interfaces' documentation and
 from what the drivers call, without copying Linux code. Please keep it that way: no Linux
-header, function or comment goes in here.
+header, function or comment goes in here. The headers of the graphics core belong to that
+component: they are pinned files too, and only its sources and `src/screen.c` include them.
 
 Linux files are downloaded for the build and keep their own licences. `virtio_net` is
 GPL-2.0-or-later and the four device headers it includes are BSD-3-Clause. `e1000e` is GPL-2.0
-only. An image that contains a driver is distributed under the driver's licence, with its source.
+only. The graphics core is mostly under MIT terms, with files under GPL-2.0 among them. An image that contains a driver is distributed under the driver's licence, with its source.

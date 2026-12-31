@@ -29,7 +29,6 @@ static __noreturn void leave(int status)
         } \
     } while (0)
 
-ll_net* ll_shared;
 u64 ll_device, ll_generation;
 static u64 ticks, calls, parked;
 static const char* expected;
@@ -41,6 +40,11 @@ void ll_panic(const char* reason)
     if (!right)
         printf("panic: %s\n", reason);
     leave(right ? 7 : 1);
+}
+
+void ll_service_log(const char* line)
+{
+    (void)line;
 }
 
 void ll_host_log(const char* line)
@@ -89,7 +93,7 @@ void ll_bus_slice(void)
 {
 }
 
-int ll_net_budget(int weight)
+int ll_service_budget(int weight)
 {
     return weight;
 }

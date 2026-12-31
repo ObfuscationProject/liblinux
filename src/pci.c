@@ -396,7 +396,8 @@ void *ll_bus_heap(const ll_header *header, size_t *size)
 
 bool ll_bus_compatible(const ll_header *header, u32 target)
 {
-	return ll_pci_compatible(header, target) && header->required == (LL_PCI | LL_ETHERNET);
+	return ll_pci_compatible(header, target) && header->required == (LL_PCI | ll_service) &&
+	       (ll_service != LL_GRAPHICS || header->minor >= LL_GRAPHICS_MINOR);
 }
 
 void ll_bus_init(void *memory, size_t size)
@@ -411,7 +412,7 @@ void ll_bus_init(void *memory, size_t size)
 	driver = NULL;
 	ll_call(LL_HELLO, ll_device, 0, 0, NULL);
 	ll_time_init();
-	device = (struct pci_dev){ .dev = { .name = "0000:00:00.0" }, .bus = &bus, .irq = LINE,
+	device = (struct pci_dev){ .dev = { .name = "0000:00:00.0", .ll_bus = LL_BUS_PCI }, .bus = &bus, .irq = LINE,
 				   .error_state = pci_channel_io_normal };
 	config(PCI_VENDOR_ID, 4, false, &word);
 	device.vendor = (u16)word;
@@ -471,36 +472,4 @@ u32 ll_bus_next(u32 limit)
 		if (pending & (1u << i) && !vectors[kind == LL_PCI_INTX ? 0 : 1 + i].off)
 			return 1;
 	return limit;
-}
-
-/* The driver frees a frame when it was sent or could not be. */
-bool ll_bus_drops(void)
-{
-	return true;
-}
-
-bool ll_bus_sent(u64 before)
-{
-	(void)before;
-	return true;
-}
-
-u64 ll_bus_sending(void)
-{
-	return 0;
-}
-
-u64 ll_bus_completed(void)
-{
-	return ll_net_finished;
-}
-
-u64 ll_bus_link(void)
-{
-	const struct net_device *net = ll_netdev();
-	u64 link = (u64)net->carrier << 48;
-
-	for (unsigned int i = 0; i < ETH_ALEN; ++i)
-		link |= (u64)net->dev_addr[i] << (8 * i);
-	return link;
 }

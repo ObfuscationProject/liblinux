@@ -75,6 +75,8 @@ struct page {
 struct page *ll_alloc_pages(gfp_t flags, unsigned int order);
 #define alloc_pages(flags, order) ll_alloc_pages(flags, order)
 #define alloc_page(flags) ll_alloc_pages(flags, 0)
+/* Other pages belong to a buffer. */
+bool ll_page_in_heap(const struct page *page);
 void __free_pages(struct page *page, unsigned int order);
 #define __free_page(page) __free_pages(page, 0)
 void get_page(struct page *page);

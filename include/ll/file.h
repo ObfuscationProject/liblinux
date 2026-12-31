@@ -97,8 +97,15 @@ struct file {
 	struct path f_path;
 	struct dentry dentry;
 	struct work_struct release;
-	/* The supervisor's name for it, once it knows the file. */
+	/* The supervisor's name for it, and its place among those that the supervisor knows. */
 	u32 id;
+	unsigned int installed;
+	struct list_head known;
+	/* Queues that can change the answer of the last poll. */
+	struct ll_watch {
+		wait_queue_entry_t entry;
+		wait_queue_head_t *queue;
+	} watches[3];
 };
 #define file_inode(file) ((file)->f_inode)
 #define inode_set_bytes(inode, bytes) ((void)(inode), (void)(bytes))
@@ -166,6 +173,30 @@ int register_chrdev(unsigned int major, const char *name, const struct file_oper
 void unregister_chrdev(unsigned int major, const char *name);
 /* For the requests of the supervisor: opens a node of a registered number. */
 struct file *ll_file_open(dev_t node, unsigned int flags);
+/* The events that are there. When they may be different, the function below is called once. */
+__poll_t ll_file_poll(struct file *file, __poll_t wanted);
+void ll_file_changed(struct file *file);
+
+/* The program behind a request. The functions below take it from the current thread, and refuse without one. */
+struct ll_caller {
+	struct pid *pid;
+	bool admin;
+	/* The name of the request for the supervisor. */
+	u32 place;
+	char name[16];
+};
+/* What the exchange or a test provides. 0 or -EFAULT. */
+int ll_user_read(const struct ll_caller *caller, void *to, u64 from, size_t size);
+int ll_user_write(const struct ll_caller *caller, u64 to, const void *from, size_t size);
+/* A free number, or an error. It stays taken until it is given back or gets its file. */
+int ll_fd_reserve(const struct ll_caller *caller, unsigned int flags);
+void ll_fd_cancel(const struct ll_caller *caller, unsigned int fd);
+/* The descriptor has the caller's reference from now on. */
+void ll_fd_install(const struct ll_caller *caller, unsigned int fd, struct file *file);
+/* Without a reference of its own. NULL for files of others. */
+struct file *ll_fd_find(const struct ll_caller *caller, unsigned int fd);
+/* The one with this number, now with one more reference. NULL without memory. */
+struct pid *ll_pid(int number);
 
 /* Descriptors of the program behind the current request. */
 int get_unused_fd_flags(unsigned int flags);
@@ -278,6 +309,7 @@ static inline void poll_wait(struct file *file, wait_queue_head_t *queue, poll_t
 struct pid {
 	refcount_t count;
 	int number;
+	struct list_head entry;
 };
 #define CAP_SYS_ADMIN 21
 #define CAP_SYS_NICE 23

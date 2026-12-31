@@ -434,7 +434,8 @@ struct work_struct *current_work(void);
 #define WQ_UNBOUND 1u
 #define WQ_MEM_RECLAIM 2u
 #define WQ_HIGHPRI 4u
-#define system_wq ((struct workqueue_struct *)NULL)
+extern struct workqueue_struct ll_system_queue;
+#define system_wq (&ll_system_queue)
 #define system_unbound_wq system_wq
 #define system_highpri_wq system_wq
 #define system_percpu_wq system_wq

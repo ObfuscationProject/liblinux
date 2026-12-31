@@ -24,6 +24,8 @@ struct task_struct {
 	void *data;
 	const char *comm;
 	int pid;
+	/* The program whose request this thread works on, or NULL. */
+	struct ll_caller *caller;
 };
 
 extern struct task_struct *ll_current;

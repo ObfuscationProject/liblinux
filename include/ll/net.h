@@ -4,6 +4,7 @@
 #define LL_NET_H
 
 #include "device.h"
+#include "misc.h"
 #include "pm.h"
 #include "skb.h"
 
@@ -358,12 +359,6 @@ enum {
 #define netif_msg_pktdata(adapter) ((adapter)->msg_enable & NETIF_MSG_PKTDATA)
 #define netif_msg_hw(adapter) ((adapter)->msg_enable & NETIF_MSG_HW)
 #define netif_msg_init(level, standard) ((level) < 0 ? (standard) : (int)((1u << (level)) - 1))
-enum {
-	DUMP_PREFIX_NONE,
-	DUMP_PREFIX_ADDRESS,
-	DUMP_PREFIX_OFFSET,
-};
-#define print_hex_dump(...) ll_refuse("print_hex_dump")
 u32 ether_crc_le(int length, const u8 *data);
 
 /* A function of an interface that the domain does not offer. It ends the domain. */

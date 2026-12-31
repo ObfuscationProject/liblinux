@@ -21,8 +21,15 @@ struct kobject {
 	const char *name;
 	struct kobject *parent;
 };
+/* What the device is found on. */
+enum ll_bus {
+	LL_BUS_NONE,
+	LL_BUS_PCI,
+	LL_BUS_VIRTIO,
+};
 struct device {
 	struct kobject kobj;
+	enum ll_bus ll_bus;
 	struct device *parent;
 	struct class *class;
 	const struct device_type *type;
@@ -51,6 +58,9 @@ static inline const char *dev_name(const struct device *dev)
 
 /* Memory that goes away with the device. */
 void *devm_kzalloc(struct device *dev, size_t size, gfp_t flags);
+int devm_add_action(struct device *dev, void (*action)(void *data), void *data);
+int devm_add_action_or_reset(struct device *dev, void (*action)(void *data), void *data);
+void devm_release_action(struct device *dev, void (*action)(void *data), void *data);
 void devm_kfree(struct device *dev, const void *memory);
 void ll_release_managed(struct device *dev);
 
@@ -123,7 +133,7 @@ struct ll_entry {
 };
 #define ll_entry_named(file, level, begin, end) \
 	static const struct ll_entry LL_JOIN_NAME(ll_entry_, __COUNTER__) \
-		__attribute__((used, section(".ll_entry." level), aligned(8))) = { file, begin, end }
+		__attribute__((used, section("ll_entries_" level), aligned(8))) = { file, begin, end }
 #define LL_JOIN_NAME_2(a, b) a##b
 #define LL_JOIN_NAME(a, b) LL_JOIN_NAME_2(a, b)
 #define subsys_initcall(function) ll_entry_named(KBUILD_MODNAME, "1", function, NULL)

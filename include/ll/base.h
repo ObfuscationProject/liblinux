@@ -3,6 +3,9 @@
 #ifndef LL_BASE_H
 #define LL_BASE_H
 
+/* The domain runs on little-endian machines only. */
+#define __LITTLE_ENDIAN 1234
+
 typedef __UINT8_TYPE__ u8;
 typedef __UINT16_TYPE__ u16;
 typedef __UINT32_TYPE__ u32;

@@ -315,8 +315,19 @@ int virtio_find_vqs(struct virtio_device *vdev, unsigned int count, struct virtq
 	return result;
 }
 
+static void config_set(struct virtio_device *vdev, unsigned int offset, const void *from, unsigned int size)
+{
+	char __iomem *const to = (char __iomem *)t.part[SPECIFIC] + offset;
+
+	(void)vdev;
+	BUG_ON(!t.part[SPECIFIC] || size != 4 || offset & 3 || offset > t.length[SPECIFIC] ||
+	       size > t.length[SPECIFIC] - offset);
+	writel(*(const u32 *)from, to);
+}
+
 static const struct virtio_config_ops config_ops = {
 	.get = config_get,
+	.set = config_set,
 	.del_vqs = delete_queues,
 };
 
@@ -416,7 +427,7 @@ static int transport_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	memset(&t, 0, sizeof(t));
 	t.pdev = pdev;
 	t.vdev = (struct virtio_device){
-		.dev = { .name = "virtio0", .parent = &pdev->dev },
+		.dev = { .name = "virtio0", .parent = &pdev->dev, .ll_bus = LL_BUS_VIRTIO },
 		.id = { .device = pdev->device - 0x1040u, .vendor = pdev->subsystem_vendor },
 		.config = &config_ops,
 		.config_enabled = true,
@@ -628,6 +639,10 @@ bool virtqueue_poll(struct virtqueue *vq, unsigned int seen)
 	/* The device must see the flag before its index is read. */
 	mb();
 	return !of(vq)->broken && READ_ONCE(of(vq)->used->index) != (u16)seen;
+}
+bool virtqueue_enable_cb(struct virtqueue *vq)
+{
+	return !virtqueue_poll(vq, virtqueue_enable_cb_prepare(vq));
 }
 bool virtqueue_enable_cb_delayed(struct virtqueue *vq)
 {

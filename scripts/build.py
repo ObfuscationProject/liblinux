@@ -19,7 +19,11 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = json.loads((ROOT / "linux.json").read_bytes())
-# Which files of the runtime are only for some buses.
+# Which files of the runtime are only for some services and buses.
+SERVICES = {
+    "net": {"netdev.c", "skb.c", "refuse.c"},
+    "graphics": {"graphics.c", "screen.c", "file.c", "buffer.c", "model.c", "component.c"},
+}
 BUSES = {
     "virtio": {"virtio.c", "virtio_device.c"},
     "pci": {"pci.c"},
@@ -34,7 +38,8 @@ COMMON = ["-std=gnu11", "-ffreestanding", "-fno-strict-aliasing", "-Wall", "-Wex
           # A waiter on the stack leaves its list before the function returns, which GCC cannot see.
           "-Wno-dangling-pointer"]
 # The driver as its own project builds it: signedness and unused results are not its concern.
-IMPORTED = ["-Wno-unused-value", "-Wno-maybe-uninitialized", "-Wno-unused-function"]
+IMPORTED = ["-Wno-unused-value", "-Wno-maybe-uninitialized", "-Wno-unused-function",
+            "-Wno-type-limits", "-Wno-empty-body", "-Wno-stringop-overflow"]
 
 
 def digest(path: Path) -> str:
@@ -85,9 +90,13 @@ def unpack(archives: Path, tree: Path) -> Path:
 
 def sources(driver: str, tree: Path) -> list[Path]:
     """The runtime with the bus of this driver, and the files of the driver."""
-    unused = set().union(*BUSES.values()) - BUSES[PIN["drivers"][driver]["bus"]]
+    about = PIN["drivers"][driver]
+    service = about.get("service", "net")
+    used = SERVICES[service] | BUSES[about["bus"]] | ({"net_pci.c"} if service == "net" and about["bus"] != "virtio" else set())
+    unused = set().union({"net_pci.c"}, *SERVICES.values(), *BUSES.values()) - used
+    parts = tuple(about["files"]) if isinstance(about["files"], list) else about["files"]
     return [*(path for path in sorted((ROOT / "src").glob("*.c")) if path.name not in unused),
-            *(tree / name for name in PIN["files"] if name.startswith(PIN["drivers"][driver]["files"]) and name.endswith(".c"))]
+            *(tree / name for name in PIN["files"] if name.startswith(parts) and name.endswith(".c"))]
 
 
 def compile_all(cc: str, flags: list[str], driver: str, tree: Path, out: Path) -> list[Path]:
@@ -95,11 +104,13 @@ def compile_all(cc: str, flags: list[str], driver: str, tree: Path, out: Path) -
     # Of Linux's own headers only the BSD-licensed description of the device is visible.
     include = ["-I", ROOT / "include", "-I", ROOT / "exchange", "-I", tree / "include", "-I", tree / "include/uapi"]
 
+    defines = [f"-D{name}=1" for name in PIN["drivers"][driver].get("defines", [])]
+
     def build(source: Path) -> Path:
         imported = source.is_relative_to(tree)
         target = out / (("driver-" if imported else "") + source.stem + ".o")
         subprocess.run([cc, *COMMON, *(IMPORTED if imported else []), *flags, *include,
-                        f'-DKBUILD_MODNAME="{driver}"', "-c", source, "-o", target], check=True)
+ *defines, f'-DKBUILD_MODNAME="{driver}"', "-c", source, "-o", target], check=True)
         return target
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -146,7 +157,7 @@ def matches(program: Path, bus: str) -> list[bytes]:
     return found
 
 
-def manifest(arch: str, bus: str, program: Path) -> bytes:
+def manifest(arch: str, bus: str, service: str, program: Path) -> bytes:
     """What the image needs. The kernel documents the sixteen words in docs/modules/liblinux.md."""
     magic, major, page, queue_depth, tick, vectors, transmit_credit = 0x58454c4c, 1, 4096, 8, 10_000_000, 4, 1
     machine, virtio, device = {"x86_64": (62, 8, 0x10411af4), "aarch64": (183, 0, 1)}[arch]
@@ -154,9 +165,11 @@ def manifest(arch: str, bus: str, program: Path) -> bytes:
         minor, services, heap, receive_credit = 3, 2, 256, 64
         return struct.pack("<16I", magic, major, minor, machine, page, services, virtio, device, heap, queue_depth,
                            tick, vectors, receive_credit, transmit_credit, 0, 0)
-    # A PCI function with an Ethernet service: heap in pages, image limit in pages.
+    # A PCI function: heap in pages, image limit in pages.
     found = matches(program, bus)
     minor, services, run, heap, image_pages = 4, 4 | 8, 65536, 1024, 256
+    if service == "graphics":
+        minor, services, heap = 5, 4 | 16, 2048
     return struct.pack("<16I", magic, major, minor, machine, page, services, len(found), run, heap, 0, tick, vectors,
                        image_pages, 1, 0, 0) + b"".join(found)
 
@@ -171,6 +184,7 @@ def host(args: argparse.Namespace, name: str) -> tuple[Path, list[str]]:
 PARTS = {
     "threads": ("exec", "thread", "lock", "memory", "text", "time"),
     "tables": ("list", "tree", "idr", "memory", "text"),
+    "words": ("text", "string", "memory"),
 }
 
 
@@ -194,9 +208,12 @@ def test(args: argparse.Namespace) -> None:
             continue
         out, flags = host(args, driver)
         objects = compile_all(args.cc, [*flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE"], driver, tree, out)
-        model = "virtio" if about["bus"] == "virtio" else "pci"
+        graphics = about.get("service") == "graphics"
+        model = "graphics" if graphics else "virtio" if about["bus"] == "virtio" else "pci"
+        # The programs of a test use the published interface of the driver.
+        wire = ["-I", tree / "include/uapi", "-pthread"] if graphics else []
         card = [f'-DCARD="card_{about["card"]}.h"'] if "card" in about else []
-        subprocess.run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags, *card, "-I", ROOT / "exchange",
+        subprocess.run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags, *card, *wire, "-I", ROOT / "exchange",
                         ROOT / "tests" / f"{model}.c", *objects, "-o", out / "test"], check=True)
         subprocess.run([out / "test"], check=True, timeout=300)
 
@@ -220,7 +237,7 @@ def image(args: argparse.Namespace) -> None:
         subprocess.run([*link, "-s", "-o", program, *objects], check=True)
         # The kernel reads the manifest first. A distribution puts the package in its boot archive.
         package = program.with_suffix(".okdrv")
-        data = manifest(args.arch, about["bus"], named) + program.read_bytes()
+        data = manifest(args.arch, about["bus"], about.get("service", "net"), named) + program.read_bytes()
         package.write_bytes(data)
         print(f"liblinux package={driver} arch={args.arch} bytes={len(data)} "
               f"sha256={hashlib.sha256(data).hexdigest()} file={package}")

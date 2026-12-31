@@ -29,8 +29,11 @@ static unsigned int worker_count;
 static DECLARE_WAIT_QUEUE_HEAD(finished);
 static struct rcu_head *given_away;
 
+struct workqueue_struct ll_system_queue;
+
 void ll_exec_init(void)
 {
+	ll_system_queue = (struct workqueue_struct){ .name = "events" };
 	INIT_LIST_HEAD(&works);
 	INIT_LIST_HEAD(&timers);
 	INIT_LIST_HEAD(&polls);
@@ -493,7 +496,7 @@ static bool run_next_poll(void)
 	for (struct list_head *at = polls.next; at != &polls; at = at->next) {
 		struct napi_struct *napi = list_entry(at, struct napi_struct, entry);
 		/* One that only collects sent frames needs no room. */
-		const int budget = napi->sends ? napi->weight : ll_net_budget(napi->weight);
+		const int budget = napi->sends ? napi->weight : ll_service_budget(napi->weight);
 
 		if (budget) {
 			run_poll(napi, budget);

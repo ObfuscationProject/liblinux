@@ -15,6 +15,7 @@ typedef unsigned long vm_flags_t;
 typedef unsigned int vm_fault_t;
 
 struct ll_buffer {
+	struct list_head entry;
 	unsigned long count;
 	/* The supervisor's name for the set. */
 	u32 id;
@@ -77,7 +78,11 @@ void ll_unmap_programs(struct address_space *space, loff_t from, loff_t size);
 #define folio_nr_pages(folio) ((void)(folio), 1ul)
 phys_addr_t ll_page_bus(const struct page *page);
 #define page_to_phys(page) ll_page_bus(page)
-#define page_to_pfn(page) ((unsigned long)(ll_page_bus(page) >> PAGE_SHIFT))
+/* A page of a set has a number that names both. Only mappings of programs use such numbers. */
+unsigned long ll_page_frame(const struct page *page);
+#define page_to_pfn(page) ll_page_frame(page)
+#define LL_FRAME_SET BIT_ULL(51)
+#define LL_FRAME_PAGES 20
 #define folio_pfn(folio) page_to_pfn(&(folio)->page)
 #define folio_mark_dirty(folio) ((void)(folio))
 #define folio_mark_accessed(folio) ((void)(folio))
@@ -205,10 +210,8 @@ struct vm_area_struct {
 	void *vm_private_data;
 	struct file *vm_file;
 	struct mm_struct *vm_mm;
-	/* What the driver put there: a run of bus addresses, or single pages. */
-	phys_addr_t ll_bus;
-	bool ll_run;
-	phys_addr_t *ll_pages;
+	/* What the driver put there: so many pages from this one on. */
+	unsigned long ll_frame, ll_count;
 };
 #define VM_READ 1ul
 #define VM_WRITE 2ul
