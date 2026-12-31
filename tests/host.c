@@ -117,7 +117,7 @@ static void device_runs(void)
                                         : (unsigned)__builtin_ctz(d.posted[0]);
         ll_net_buffer* buffer = (ll_net_buffer*)pages[page];
         memset(buffer, 0, sizeof(*buffer));
-        buffer->buffers = 1;
+        buffer->buffers = page & 1; // Real devices differ in this field.
         memcpy(buffer->frame, give[done].data, give[done].length);
         complete(0, page, 12 + give[done].length);
         ++done;

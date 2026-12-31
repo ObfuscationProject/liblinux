@@ -6,7 +6,9 @@ run unmodified Linux drivers in a domain of their own: private page tables, one 
 watchdog, and an exchange of messages as the only connection to the kernel.
 
 **State:** the first driver, `drivers/net/virtio_net.c` of Linux 6.18.68, compiles unchanged for
-x86_64 and aarch64 and carries traffic in the hosted tests.
+x86_64 and aarch64. It carries traffic in the hosted tests and in ObfuscationKernel under QEMU,
+where it answers the echo requests of a test peer on both machines. Real network cards have
+not been tried.
 
 | Path | Contents |
 | --- | --- |
