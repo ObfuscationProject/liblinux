@@ -127,7 +127,8 @@ bool ll_net_send(void)
 		struct sk_buff *skb;
 		netdev_tx_t result;
 
-		if (queue->stopped)
+		/* Without a link the driver stops the queue. It still takes a frame that was on its way. */
+		if (queue->stopped && device->carrier)
 			break;
 		skb = alloc_skb(device->needed_headroom + 16u + frame->length, GFP_ATOMIC);
 		if (!skb)
@@ -187,8 +188,8 @@ void ll_net_publish(u64 config)
 	link->generation = ll_generation;
 	for (unsigned int i = 0; i < ETH_ALEN; ++i)
 		link->mac[i] = (u8)(config >> (8 * i));
-	/* The driver's view: it follows the device after its own work has run. */
-	link->up = device && device->running && device->carrier;
+	/* As the supervisor read it just now. The driver hears of a change in the next slice. */
+	link->up = device && device->running && (config >> 48 & 1);
 }
 
 void netif_carrier_on(struct net_device *dev)

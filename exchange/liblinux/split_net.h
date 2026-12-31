@@ -4,7 +4,7 @@
 
 #include "split_block.h"
 
-#define LL_NET_MINOR 2u
+#define LL_NET_MINOR 3u
 #define LL_AARCH64 183u
 #define LL_SPLIT_NET 2u
 #define LL_NET_SLOT 8u
@@ -19,6 +19,7 @@
 // Zeroed memory for the driver to divide, whole from the start of every generation.
 #define LL_HEAP_BASE 0x40100000u
 #define LL_HEAP_PAGES 256u
+#define LL_TEXT_MAX 128u
 #define LL_NET_FEATURES ((1ull << 32) | (1u << 16) | (1u << 5))
 
 enum ll_net_operation
@@ -75,6 +76,8 @@ typedef struct ll_net
     ll_net_link link;
     ll_frames tx, rx;
     ll_net_queue queue[2];
+    // The domain's last line of text, for the supervisor's log when the domain ends.
+    char text[LL_TEXT_MAX];
 } ll_net;
 
 typedef struct ll_net_buffer
@@ -91,7 +94,7 @@ typedef struct ll_net_buffer
 #endif
 LL_CHECK(sizeof(ll_frame) == 1536 && sizeof(ll_frames) == 12296, "frame ring");
 LL_CHECK(sizeof(ll_net_stats) == 48 && sizeof(ll_net_link) == 64, "link");
-LL_CHECK(sizeof(ll_net_queue) == 216 && sizeof(ll_net) == 25088, "network");
+LL_CHECK(sizeof(ll_net_queue) == 216 && sizeof(ll_net) == 25216, "network");
 LL_CHECK(__builtin_offsetof(ll_net_buffer, frame) == 12 && sizeof(ll_net_buffer) == 1526, "modern header");
 #undef LL_CHECK
 
@@ -101,8 +104,8 @@ static inline int ll_net_compatible(const ll_header* h, ll_u32 target)
            && ll_le32(h->size) == sizeof(ll_exchange) && ll_le32(h->target) == target
            && (target == LL_X86_64 || target == LL_AARCH64) && (ll_le32(h->offered) & LL_SPLIT_NET)
            && ll_le32(h->required) == LL_SPLIT_NET && h->generation && h->device && ll_le32(h->page_size) == LL_PAGE
-           && ll_le32(h->tick_ns) == LL_TICK_NS && ll_le32(h->slots) == LL_SLOTS && ll_le32(h->arena_pages) == LL_HEAP_PAGES
-           && !h->reserved;
+           && ll_le32(h->tick_ns) == LL_TICK_NS && ll_le32(h->slots) == LL_SLOTS
+           && ll_le32(h->arena_pages) == LL_HEAP_PAGES && !h->reserved;
 }
 
 // A peek retains ownership until release. A short destination never consumes a frame.

@@ -29,8 +29,10 @@ python3 scripts/build.py test
 python3 scripts/build.py image --arch x86_64 --prefix /opt/tc/x86_64-elf/bin/x86_64-elf-
 ```
 
-The second command writes `build/x86_64/virtio_net.elf`. A kernel built with
-`--liblinux=y --liblinux_driver=FILE` runs it.
+The second command writes a driver package, `build/x86_64/virtio_net.okdrv`: a manifest of
+64 bytes and the image. ObfuscationOS puts it in its boot archive with
+`--linux_network_driver=FILE`, and a kernel built with `--liblinux=y` runs it from there.
+Package and kernel must be built with the same version of the headers in `exchange/`.
 
 ## How it works
 

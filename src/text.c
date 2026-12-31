@@ -219,7 +219,7 @@ int sprintf(char *to, const char *format, ...)
 	return length;
 }
 
-/* The exchange has no message for text yet. A debugger finds the last lines here. */
+/* The supervisor prints the last line when a domain ends. A debugger finds a few more here. */
 char ll_log_lines[8][128];
 unsigned int ll_log_next;
 
@@ -231,6 +231,8 @@ void ll_log(const char *format, ...)
 	__builtin_va_start(list, format);
 	vsnprintf(line, sizeof(ll_log_lines[0]), format, list);
 	__builtin_va_end(list);
+	if (ll_shared)
+		memcpy(ll_shared->text, line, sizeof(ll_shared->text));
 #ifdef LL_HOST
 	ll_host_log(line);
 #endif

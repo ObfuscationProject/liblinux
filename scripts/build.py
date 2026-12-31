@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -88,6 +89,15 @@ def compile_all(cc: str, flags: list[str], tree: Path, out: Path) -> list[Path]:
         return list(pool.map(build, [*sorted((ROOT / "src").glob("*.c")), tree / DRIVER]))
 
 
+def manifest(arch: str) -> bytes:
+    """What the image needs. The kernel documents the sixteen words in docs/modules/liblinux.md."""
+    magic, major, minor, page, network, heap = 0x58454c4c, 1, 3, 4096, 2, 256
+    machine, transport, device = {"x86_64": (62, 8, 0x10411af4), "aarch64": (183, 0, 1)}[arch]
+    queue_depth, tick, vectors, receive_credit, transmit_credit = 8, 10_000_000, 4, 64, 1
+    return struct.pack("<16I", magic, major, minor, machine, page, network, transport, device, heap, queue_depth,
+                       tick, vectors, receive_credit, transmit_credit, 0, 0)
+
+
 def test(args: argparse.Namespace) -> None:
     tree = unpack(args.archives, args.build / "linux")
     out = args.build / ("host-sanitized" if args.sanitize else "host")
@@ -111,8 +121,11 @@ def image(args: argparse.Namespace) -> None:
     # The first has the names for a debugger, the second is what the kernel loads.
     subprocess.run([*link, "-o", program.with_suffix(".debug"), *objects], check=True)
     subprocess.run([*link, "-s", "-o", program, *objects], check=True)
-    data = program.read_bytes()
-    print(f"liblinux image={args.arch} bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} file={program}")
+    # The kernel reads the manifest first. A distribution puts the package in its boot archive.
+    package = program.with_suffix(".okdrv")
+    data = manifest(args.arch) + program.read_bytes()
+    package.write_bytes(data)
+    print(f"liblinux package={args.arch} bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} file={package}")
 
 
 def main() -> None:

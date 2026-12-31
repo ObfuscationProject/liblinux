@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 void ll_main(ll_exchange* exchange, ll_net* net, void* heap, size_t heap_size);
 size_t ll_heap_used(void);
@@ -38,10 +40,13 @@ static struct
     ll_u16 available[2], used[2];
     unsigned posted[2], sent_page[8], sent_length[8], sending;
     unsigned completed_tx;
+    unsigned stream, configs, flap; // frames that arrive during the slices, config read that sees a change
+    bool link;                      // what the last config read answered
     char last_log[128], reason[128];
 } d;
 
 static jmp_buf ended;
+static unsigned flap;
 
 // What the peer received, and what it wants to send.
 typedef struct Frame
@@ -52,6 +57,8 @@ typedef struct Frame
 
 static Frame got[64], give[64];
 static unsigned got_count, give_count;
+static void peer_sends(unsigned length, unsigned tag);
+static void device_runs(void);
 
 ll_net_buffer* ll_host_dma(ll_u32 page)
 {
@@ -184,10 +191,20 @@ void ll_host_enter(void)
         case LL_NET_READY:
             break;
         case LL_NET_CONFIG:
+            if (d.flap && ++d.configs == d.flap)
+                d.up = !d.up;
             r.value = config();
+            d.link = d.up;
             break;
         case LL_NET_POLL:
             CHECK(r.handle == lease(r.offset));
+            // A fast peer: the device completes frames while the driver runs.
+            if (d.stream && !r.offset)
+            {
+                --d.stream;
+                peer_sends(200, 0);
+                device_runs();
+            }
             net.queue[r.offset].consumed = d.used[r.offset];
             break;
         case LL_NOTIFY:
@@ -203,7 +220,7 @@ void ll_host_enter(void)
             break;
         case LL_WAIT:
         {
-            CHECK(d.armed && d.posted[0] == 255 && net.tx.head == net.tx.tail);
+            CHECK(d.armed && d.posted[0] == 255 && net.tx.head == net.tx.tail && net.link.up == d.link);
             d.slice = 0;
             const int more = d.step(d.waits++);
             const bool work = d.sending || give_count;
@@ -234,7 +251,7 @@ static bool run(const char* test, Step* step, size_t heap)
     name = test;
     const bool silent = d.silent, reorder = d.reorder, verbose = d.verbose;
     memset(&d, 0, sizeof(d));
-    d.silent = silent, d.reorder = reorder, d.verbose = verbose, d.up = true, d.step = step;
+    d.silent = silent, d.reorder = reorder, d.verbose = verbose, d.up = true, d.step = step, d.flap = flap;
     memset(&wire, 0, sizeof(wire));
     memset(&net, 0, sizeof(net));
     got_count = give_count = 0;
@@ -251,6 +268,18 @@ static bool run(const char* test, Step* step, size_t heap)
     // A page of small blocks may stay for the shared receive fragment. Nothing else does.
     CHECK(ll_heap_used() <= 4 * 4096);
     return true;
+}
+
+// A driver that is ended in the middle leaves its variables as they are. The next run needs a new process.
+static bool run_alone(const char* test, Step* step, size_t heap)
+{
+    int status;
+    fflush(NULL);
+    const pid_t child = fork();
+    if (!child)
+        _exit(run(test, step, heap) ? 0 : 2);
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) != 1);
+    return !WEXITSTATUS(status);
 }
 
 static unsigned random_state = 1;
@@ -394,9 +423,53 @@ static int flood(unsigned turn)
     return 0;
 }
 
+// Frames keep arriving in the middle of the driver's work. None is lost while the native side keeps up.
+static int stream(unsigned turn)
+{
+    ll_frame* frame;
+    if (!turn)
+        d.stream = 2000;
+    while (ll_frame_peek(&net.rx, 7, &frame) == 1)
+        ll_frame_release(&net.rx);
+    if (d.stream || turn < 4)
+        return 1;
+    CHECK(net.link.stats.rx_packets == 2000 && !net.link.stats.rx_dropped);
+    return 0;
+}
+
+// The cable is pulled with a frame on its way, and put back.
+static int pulled(unsigned turn)
+{
+    if (turn == 3 || turn == 4 || turn == 10)
+        CHECK(native_sends(60, turn));
+    if (turn == 3)
+        d.up = false;
+    if (turn == 8)
+        d.up = true;
+    if (turn == 14)
+        CHECK(got_count == 3 && net.link.up);
+    return turn < 14;
+}
+
+static int both_ways(unsigned turn)
+{
+    static unsigned begun;
+    ll_frame* frame;
+    if (!turn)
+        begun = 0;
+    while (ll_frame_peek(&net.rx, 7, &frame) == 1)
+        ll_frame_release(&net.rx);
+    got_count = 0;
+    for (; begun - d.completed_tx < 8; ++begun)
+        native_sends(1514, begun);
+    for (unsigned i = 0; i < 8; ++i)
+        peer_sends(1514, i);
+    return turn < 200;
+}
+
 static int nothing(unsigned turn)
 {
-    return turn < 3;
+    return turn < 14;
 }
 
 // Completions out of order: every frame arrives once, unchanged.
@@ -447,6 +520,18 @@ int main(int argc, char** argv)
     for (size_t heap = 8 * 4096; heap <= 64 * 4096; heap += 4096)
         refused += !run("little memory", nothing, heap);
     CHECK(refused > 0 && refused < 56);
-    printf("liblinux scope=hosted driver=virtio_net traffic=pass silence=pass link=pass flood=pass order=pass memory=pass\n");
+    refused = 0;
+    for (size_t heap = 9 * 4096; heap <= 24 * 4096; heap += 4096)
+        refused += !run_alone("little memory both ways", both_ways, heap);
+    CHECK(refused > 0 && refused < 12);
+    CHECK(run("stream", stream, 1 << 20));
+    CHECK(run("cable pulled", pulled, 1 << 20));
+    for (unsigned at = 2; at < 12; ++at)
+    {
+        flap = at;
+        CHECK(run("link change within a slice", nothing, 1 << 20));
+    }
+    printf("liblinux scope=hosted driver=virtio_net traffic=pass silence=pass link=pass flood=pass order=pass memory=pass "
+           "stream=pass\n");
     return 0;
 }

@@ -93,8 +93,17 @@ static bool wait_event(void)
 
 static void settle(void)
 {
-	while (ll_exec_run() && (ll_net_send() || ll_virtio_service()))
-		barrier();
+	bool done;
+
+	/*
+	 * The device is not asked again here: more completions are for the next slice. The native
+	 * side takes received frames between slices, and the supervisor bounds the calls in one.
+	 */
+	do
+		done = ll_exec_run();
+	while (ll_net_send() && done);
+	if (ll_shared->tx.head != ll_shared->tx.tail)
+		ll_panic("no memory or no room for a frame of the native side");
 }
 
 /* Returns after an orderly stop, with everything the driver owned given back. */
