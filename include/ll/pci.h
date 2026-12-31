@@ -45,6 +45,13 @@ void iounmap(const volatile void __iomem *address);
 
 /* Transfers. The heap is contiguous for the device in runs, whose bus addresses the kernel publishes. */
 #define DMA_BIT_MASK(bits) ((bits) == 64 ? ~0ull : (1ull << ((bits) & 63)) - 1)
+#define DEFINE_DMA_UNMAP_ADDR(field) dma_addr_t field
+#define DEFINE_DMA_UNMAP_LEN(field) u32 field
+#define dma_unmap_addr(item, field) ((item)->field)
+#define dma_unmap_len(item, field) ((item)->field)
+#define dma_unmap_addr_set(item, field, value) ((void)((item)->field = (value)))
+#define dma_unmap_len_set(item, field, value) ((void)((item)->field = (value)))
+
 #define DMA_MAPPING_ERROR (~(dma_addr_t)0)
 int dma_set_mask_and_coherent(struct device *dev, u64 mask);
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *bus, gfp_t flags);
@@ -67,6 +74,14 @@ static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t bus
 	(void)dev, (void)bus, (void)size, (void)direction;
 	dma_wmb();
 }
+/* Coherent memory needs only ordering. A stronger barrier is safe even when optional. */
+#define dma_map_page_attrs(dev, page, offset, size, dir, attrs) \
+	((void)(attrs), dma_map_page(dev, page, offset, size, dir))
+#define dma_unmap_page_attrs(dev, bus, size, dir, attrs) ((void)(attrs), dma_unmap_page(dev, bus, size, dir))
+#define dma_sync_single_range_for_cpu(dev, bus, offset, size, dir) \
+	dma_sync_single_for_cpu(dev, (bus) + (offset), size, dir)
+#define dma_sync_single_range_for_device(dev, bus, offset, size, dir) \
+	dma_sync_single_for_device(dev, (bus) + (offset), size, dir)
 #define dma_unmap_single(dev, bus, size, direction) dma_sync_single_for_cpu(dev, bus, size, direction)
 #define dma_unmap_page(dev, bus, size, direction) dma_sync_single_for_cpu(dev, bus, size, direction)
 
@@ -93,6 +108,8 @@ struct pci_device_id {
 	u32 override_only;
 };
 #define PCI_ANY_ID (~0u)
+#define PCI_VENDOR_ID_DELL 0x1028
+#define PCI_VENDOR_ID_HP 0x103c
 #define PCI_VENDOR_ID_INTEL 0x8086
 #define PCI_VENDOR_ID_REDHAT_QUMRANET 0x1af4
 #define PCI_VENDOR_ID_LOONGSON 0x0014
@@ -130,6 +147,8 @@ struct pci_device_id {
 #define PCI_EXP_LNKCTL_ASPM_L1 0x2
 #define PCI_EXP_LNKSTA 18
 #define PCI_EXP_LNKSTA_CLS 0xf
+#define PCI_EXP_LNKSTA_CLS_2_5GB 1
+#define PCI_EXP_LNKSTA_CLS_5_0GB 2
 #define PCI_EXP_LNKSTA_NLW 0x3f0
 #define PCI_EXP_DEVCTL2 40
 #define PCI_LTR_VALUE_MASK 0x3ff
@@ -188,7 +207,7 @@ struct pci_dev {
 	unsigned short vendor, device, subsystem_vendor, subsystem_device;
 	unsigned int class, devfn, irq;
 	u8 revision, pcie_cap, msi_cap, msix_cap;
-	bool msi_enabled, msix_enabled, pme_poll;
+	bool is_virtfn, msi_enabled, msix_enabled, pme_poll;
 	pci_power_t current_state;
 	pci_channel_state_t error_state;
 	struct ll_resource resource[PCI_STD_NUM_BARS];
@@ -235,6 +254,16 @@ void pci_unregister_driver(struct pci_driver *driver);
 #define pci_resource_start(pdev, bar) ((pdev)->resource[bar].start)
 #define pci_resource_len(pdev, bar) ((pdev)->resource[bar].size)
 #define pci_resource_flags(pdev, bar) ((pdev)->resource[bar].flags)
+#define pci_resource_end(pdev, bar) (pci_resource_start(pdev, bar) + pci_resource_len(pdev, bar) - 1)
+static inline void __iomem *pci_iomap(struct pci_dev *pdev, int bar, unsigned long limit)
+{
+	if ((unsigned int)bar >= PCI_STD_NUM_BARS || !(pci_resource_flags(pdev, bar) & IORESOURCE_MEM))
+		return NULL;
+	const resource_size_t size = pci_resource_len(pdev, bar);
+
+	return ioremap(pci_resource_start(pdev, bar), limit && limit < size ? limit : size);
+}
+#define pci_iounmap(pdev, address) ((void)(pdev), iounmap(address))
 #define pci_ioremap_bar(pdev, bar) ioremap(pci_resource_start(pdev, bar), pci_resource_len(pdev, bar))
 static inline int pci_select_bars(const struct pci_dev *pdev, unsigned int flags)
 {

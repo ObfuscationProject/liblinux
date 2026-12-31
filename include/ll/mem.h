@@ -39,6 +39,7 @@ static inline void *kcalloc(size_t count, size_t size, gfp_t flags)
 	return ll_alloc(ll_struct_bytes(0, size, count), flags | __GFP_ZERO);
 }
 #define kmalloc_array(count, size, flags) kmalloc(ll_struct_bytes(0, size, count), flags)
+#define vmalloc_array(count, size) kmalloc_array(count, size, GFP_KERNEL)
 #define vmalloc(size) kmalloc(size, GFP_KERNEL)
 #define vzalloc(size) kzalloc(size, GFP_KERNEL)
 #define vfree(memory) kfree(memory)
@@ -80,6 +81,8 @@ struct page *ll_alloc_pages(gfp_t flags, unsigned int order);
 bool ll_page_in_heap(const struct page *page);
 void __free_pages(struct page *page, unsigned int order);
 #define __free_page(page) __free_pages(page, 0)
+void page_ref_add(struct page *page, int count);
+void __page_frag_cache_drain(struct page *page, unsigned int count);
 void get_page(struct page *page);
 void put_page(struct page *page);
 void *page_address(const struct page *page);

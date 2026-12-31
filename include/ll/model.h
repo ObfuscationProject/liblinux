@@ -179,6 +179,10 @@ struct i2c_adapter {
 	int retries;
 	char name[48];
 };
+struct i2c_client;
+int i2c_smbus_read_byte_data(const struct i2c_client *client, u8 command);
+int i2c_smbus_write_byte_data(const struct i2c_client *client, u8 command, u8 data);
+void i2c_del_adapter(struct i2c_adapter *adapter);
 int i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *messages, int count);
 #define i2c_get_adapter(number) ((void)(number), (struct i2c_adapter *)NULL)
 #define i2c_put_adapter(adapter) ((void)(adapter))

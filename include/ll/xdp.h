@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Packet programs and user-owned packet memory. The domain offers neither: a program can
- * never be attached, so the operations below exist only for the compiler and the linker.
- * Each of them ends the domain if a driver reaches it.
+ * A driver can describe receive queues and buffers even without a packet program.
+ * Attaching programs and supplying user-owned packet memory are outside the exchange.
  */
 #ifndef LL_XDP_H
 #define LL_XDP_H
@@ -23,6 +22,8 @@ enum xdp_action {
 	XDP_TX,
 	XDP_REDIRECT,
 };
+#define XDP_WAKEUP_RX BIT(0)
+#define XDP_WAKEUP_TX BIT(1)
 #define XDP_PACKET_HEADROOM 256
 #define XDP_XMIT_FLUSH BIT(0)
 #define XDP_XMIT_FLAGS_MASK XDP_XMIT_FLUSH
@@ -37,6 +38,7 @@ enum xdp_mem_type {
 };
 struct xdp_rxq_info {
 	struct net_device *dev;
+	bool shared_pages;
 	bool registered;
 };
 struct xdp_buff {
@@ -101,6 +103,9 @@ u32 bpf_prog_run_xdp(const struct bpf_prog *prog, struct xdp_buff *xdp);
 #define trace_xdp_exception(net, prog, action) ((void)(action), LL_NO_XDP("trace_xdp_exception"))
 
 /* A driver registers its receive queues whether or not a program is attached. */
+#define xdp_rxq_info_is_reg(info) ((info)->registered)
+#define xdp_rxq_info_unreg_mem_model(info) ((void)((info)->shared_pages = false))
+#define xdp_buff_clear_frags_flag(xdp) ((void)((xdp)->flags &= ~1u))
 int xdp_rxq_info_reg(struct xdp_rxq_info *info, struct net_device *dev, u32 queue, unsigned int napi);
 int xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *info, enum xdp_mem_type type, void *allocator);
 void xdp_rxq_info_unreg(struct xdp_rxq_info *info);
@@ -125,6 +130,9 @@ struct skb_shared_info *xdp_get_shared_info_from_frame(const struct xdp_frame *f
 void xdp_update_skb_frags_info(struct sk_buff *skb, u8 count, unsigned int size, unsigned int truesize, u32 flags);
 #define xdp_data_hard_end(xdp) ((xdp)->data_hard_start + (xdp)->frame_sz - SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
 
+#define xsk_get_pool_from_qid(dev, id) ((void)(dev), (void)(id), (struct xsk_buff_pool *)NULL)
+void xsk_clear_rx_need_wakeup(struct xsk_buff_pool *pool);
+void xsk_set_rx_need_wakeup(struct xsk_buff_pool *pool);
 u32 xsk_pool_get_rx_frame_size(struct xsk_buff_pool *pool);
 u32 xsk_pool_get_headroom(struct xsk_buff_pool *pool);
 void xsk_pool_set_rxq_info(struct xsk_buff_pool *pool, struct xdp_rxq_info *info);

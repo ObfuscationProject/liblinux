@@ -277,9 +277,7 @@ __be16 eth_type_trans(struct sk_buff *skb, struct net_device *dev)
 	skb_reset_mac_header(skb);
 	__skb_pull(skb, ETH_HLEN);
 	if (header->h_dest[0] & 1) {
-		static const u8 broadcast[ETH_ALEN] = { 255, 255, 255, 255, 255, 255 };
-
-		skb->pkt_type = memcmp(header->h_dest, broadcast, ETH_ALEN) ? PACKET_MULTICAST : PACKET_BROADCAST;
+		skb->pkt_type = is_broadcast_ether_addr(header->h_dest) ? PACKET_BROADCAST : PACKET_MULTICAST;
 	} else {
 		skb->pkt_type = memcmp(header->h_dest, dev->dev_addr, ETH_ALEN) ? PACKET_OTHERHOST : PACKET_HOST;
 	}

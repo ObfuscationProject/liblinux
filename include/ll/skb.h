@@ -13,6 +13,8 @@
 #define VLAN_ETH_HLEN 18
 #define VLAN_ETH_FRAME_LEN 1518
 #define VLAN_N_VID 4096
+#define VLAN_PRIO_SHIFT 13
+#define VLAN_PRIO_MASK 0xe000
 #define VLAN_VID_MASK 0x0fff
 #define ETH_ALEN 6
 #define ETH_HLEN 14
@@ -93,6 +95,7 @@ struct sk_buff {
 	bool vlan_present, no_fcs;
 	/* A frame of the native side, which waits for the news that it was sent. */
 	bool native;
+	ktime_t tstamp;
 	__wsum csum;
 	u8 ip_summed, csum_level, pkt_type, encapsulation;
 	/* The linear part came from a page fragment and goes back with put_page. */
@@ -166,6 +169,10 @@ struct sk_buff *ll_netdev_alloc_skb(struct net_device *dev, unsigned int size, g
 #define skb_is_gso(skb) (skb_shinfo(skb)->gso_size != 0)
 #define skb_is_gso_v6(skb) ((skb_shinfo(skb)->gso_type & SKB_GSO_TCPV6) != 0)
 #define skb_checksum_none_assert(skb) ((void)((skb)->ip_summed = CHECKSUM_NONE))
+#define skb_checksum_start(skb) ((skb)->head + (skb)->csum_start)
+#define skb_txtime_consumed(skb) ((void)((skb)->tstamp = 0))
+bool skb_csum_is_sctp(const struct sk_buff *skb);
+int skb_checksum_help(struct sk_buff *skb);
 #define skb_checksum_start_offset(skb) ((int)(skb)->csum_start - (int)skb_headroom(skb))
 #define skb_hwtstamps(skb) (&skb_shinfo(skb)->hwtstamps)
 #define skb_tstamp_tx(skb, stamps) ((void)(skb), (void)(stamps))
@@ -183,8 +190,8 @@ static inline void skb_frag_fill_page_desc(skb_frag_t *frag, struct page *page, 
 #define skb_fill_page_desc(skb, index, page, offset, size) \
 	((void)(skb_shinfo(skb)->nr_frags = (u8)((index) + 1)), \
 	 skb_frag_fill_page_desc(&skb_shinfo(skb)->frags[index], page, offset, size))
-#define skb_frag_dma_map(dev, frag, offset, size, direction) \
-	dma_map_page(dev, (frag)->page, (frag)->offset + (offset), size, direction)
+#define skb_frag_dma_map(dev, frag, start, size, direction) \
+	dma_map_page(dev, (frag)->page, (frag)->offset + (start), size, direction)
 void skb_add_rx_frag(struct sk_buff *skb, int index, struct page *page, int offset, int size, unsigned int truesize);
 void skb_coalesce_rx_frag(struct sk_buff *skb, int index, int size, unsigned int truesize);
 bool skb_can_coalesce(struct sk_buff *skb, int index, const struct page *page, int offset);

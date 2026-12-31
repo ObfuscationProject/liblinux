@@ -131,6 +131,13 @@ static bool native_receives(unsigned length, unsigned tag)
     if (!found)
         return false;
     build(expected, length, tag);
+#ifdef RX_PAD
+    if (length < 60)
+    {
+        memset(expected + length, 0, 60 - length);
+        length = 60;
+    }
+#endif
     CHECK(frame->length == length && !memcmp(frame->data, expected, length));
     ll_frame_release(&net.rx);
     return true;
@@ -165,7 +172,12 @@ static int traffic(unsigned turn)
     }
     linked += !linked ? turn + 1 : 0;
     if (turn >= TURNS)
+    {
+#ifdef CHECK_INTERRUPTS
+        check_interrupts();
+#endif
         return sent != arrived || taken != offered || s.finished != sent;
+    }
     const unsigned busy = sent - (unsigned)s.finished;
     CHECK(busy <= 8);
     for (unsigned i = next_random() % (9 - busy); i; --i, ++sent)
@@ -228,7 +240,12 @@ static int cable(unsigned turn)
             peer_receives(&got[0], 60, phase - 1);
             got_count = 0;
             if (phase == 5)
+            {
+#ifdef CHECK_INTERRUPTS
+                check_interrupts();
+#endif
                 return 0;
+            }
             // These are lost, and the native side gets their credit back.
             machine.cable = false;
             card_cable();
@@ -403,6 +420,11 @@ int main(int argc, char** argv)
     want.verbose = argc > 1;
     CHECK(run("start and stop", until_linked, 1024));
     test_traffic("traffic with MSI-X", 0);
+#ifdef TEST_AUTO_MASK
+    auto_mask = true;
+    test_traffic("traffic with MSI-X automatic masking", 0);
+    auto_mask = false;
+#endif
     if ((KINDS)&LL_PCI_MSI)
         test_traffic("traffic with MSI", LL_PCI_MSIX);
     test_traffic("traffic with a line", LL_PCI_MSIX | LL_PCI_MSI);

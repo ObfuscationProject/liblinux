@@ -41,6 +41,12 @@ static inline s64 timespec64_to_ns(const struct timespec64 *time)
 {
 	return time->tv_sec * NSEC_PER_SEC + time->tv_nsec;
 }
+static inline struct timespec64 timespec64_add(struct timespec64 a, struct timespec64 b)
+{
+	const long ns = a.tv_nsec + b.tv_nsec;
+
+	return (struct timespec64){ a.tv_sec + b.tv_sec + ns / NSEC_PER_SEC, ns % NSEC_PER_SEC };
+}
 #define ns_to_ktime(ns) ((ktime_t)(ns))
 #define ktime_to_ns(time) ((s64)(time))
 /* The domain does not know the date. */

@@ -55,6 +55,11 @@ static struct
     char last_log[128], reason[128];
 } d;
 
+static ll_u64 machine_clock(void)
+{
+    return d.now * LL_TICK_NS + d.sequence * 20000;
+}
+
 static jmp_buf ended;
 static _Alignas(65536) unsigned char registers[6][WINDOW];
 static unsigned char* heap;
@@ -243,7 +248,7 @@ void ll_host_enter(void)
             CHECK(d.sequence == 1);
             break;
         case LL_CLOCK:
-            r.value = d.now * LL_TICK_NS + d.sequence * 20000;
+            r.value = machine_clock();
             r.auxiliary = 0;
             break;
         case LL_PCI_BAR:

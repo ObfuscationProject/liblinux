@@ -33,6 +33,7 @@ struct workqueue_struct ll_system_queue;
 
 void ll_exec_init(void)
 {
+	jiffies = 0;
 	ll_system_queue = (struct workqueue_struct){ .name = "events" };
 	INIT_LIST_HEAD(&works);
 	INIT_LIST_HEAD(&timers);

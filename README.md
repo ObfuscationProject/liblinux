@@ -5,17 +5,21 @@ driver calls. It lets [ObfuscationKernel](https://github.com/ObfuscationProject/
 run unmodified Linux drivers in a domain of their own: private page tables, one stack, a
 watchdog, and an exchange of messages as the only connection to the kernel.
 
-**State:** three drivers of Linux 6.18.68 compile unchanged for x86_64 and aarch64 and pass the
-hosted tests. The network drivers also carry traffic in ObfuscationKernel under QEMU:
+**State:** four drivers of Linux 6.18.68 compile unchanged for x86_64 and aarch64 and pass the
+hosted tests. `virtio_net` and `e1000e` also carry traffic in ObfuscationKernel under QEMU.
 
 | Driver | Device | How it reaches the device |
 | --- | --- | --- |
 | `drivers/net/virtio_net.c`, package `virtio_net` | virtio network device | The supervisor owns the rings |
 | The same file, package `virtio_net_pci` | virtio network device on PCI | The runtime owns the PCI function and the rings |
 | `drivers/net/ethernet/intel/e1000e/` | Intel gigabit cards, tested with QEMU's 82574L | The driver programs the PCI function itself |
+| `drivers/net/ethernet/intel/igb/` | Intel gigabit cards including 82576, I210 and I350 | The driver programs the PCI function itself. Tested with the hosted 82576 model only |
 | `drivers/gpu/drm/virtio/` with Linux's graphics core and `dma-buf` | virtio graphics device on PCI | As `virtio_net_pci`. The kernel does not serve it yet |
 
-Real cards have not been tried.
+The 82576 model exercises one receive queue and one transmit queue, with separate MSI-X
+vectors for each queue and for link changes. The test covers QEMU 8.2.2 interrupt masking,
+automatic masking on delivery, and MSI and INTx fallback. The model covers the copper port
+and advanced descriptors used by the driver. I210, I350 and real cards have not been tried.
 
 | Path | Contents |
 | --- | --- |
@@ -77,5 +81,6 @@ header, function or comment goes in here. The headers of the graphics core belon
 component: they are pinned files too, and only its sources and `src/screen.c` include them.
 
 Linux files are downloaded for the build and keep their own licences. `virtio_net` is
-GPL-2.0-or-later and the four device headers it includes are BSD-3-Clause. `e1000e` is GPL-2.0
-only. The graphics core is mostly under MIT terms, with files under GPL-2.0 among them. An image that contains a driver is distributed under the driver's licence, with its source.
+GPL-2.0-or-later and the four device headers it includes are BSD-3-Clause. `e1000e` and `igb`
+are GPL-2.0 only. The graphics core is mostly under MIT terms, with files under GPL-2.0 among
+them. An image that contains a driver is distributed under the driver's licence, with its source.

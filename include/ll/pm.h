@@ -25,6 +25,11 @@ struct dev_pm_ops {
 #define SYSTEM_SLEEP_PM_OPS(down, up) \
 	.suspend = (down), .resume = (up), .freeze = (down), .thaw = (up), .poweroff = (down), .restore = (up)
 
+#define _DEFINE_DEV_PM_OPS(name, down, up, stop, start, idle) \
+	const struct dev_pm_ops name = { SYSTEM_SLEEP_PM_OPS(down, up), RUNTIME_PM_OPS(stop, start, idle) }
+enum { SYSTEM_RUNNING, SYSTEM_POWER_OFF };
+#define system_state SYSTEM_RUNNING
+
 #define DPM_FLAG_NO_DIRECT_COMPLETE BIT(0)
 #define DPM_FLAG_SMART_PREPARE BIT(1)
 #define DPM_FLAG_SMART_SUSPEND BIT(2)
