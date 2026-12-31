@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* Packet buffers and the conversions of the virtio header. */
+/* Packet buffers. */
 #include "runtime.h"
-#include <linux/virtio_net.h>
 
 static struct sk_buff *wrap(void *data, unsigned int size, bool frag)
 {
@@ -40,11 +39,16 @@ struct sk_buff *build_skb(void *data, unsigned int size)
 
 struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int size)
 {
-	struct sk_buff *skb = alloc_skb(size + NET_SKB_PAD + NET_IP_ALIGN, GFP_ATOMIC);
+	return ll_netdev_alloc_skb(napi->dev, size, GFP_ATOMIC);
+}
+
+struct sk_buff *ll_netdev_alloc_skb(struct net_device *dev, unsigned int size, gfp_t flags)
+{
+	struct sk_buff *skb = alloc_skb(size + NET_SKB_PAD + NET_IP_ALIGN, flags);
 
 	if (skb) {
 		skb_reserve(skb, NET_SKB_PAD + NET_IP_ALIGN);
-		skb->dev = napi->dev;
+		skb->dev = dev;
 	}
 	return skb;
 }
@@ -53,6 +57,7 @@ void kfree_skb(struct sk_buff *skb)
 {
 	if (!skb || !refcount_dec_and_test(&skb->users))
 		return;
+	ll_net_finished += skb->native;
 	for (unsigned int i = 0; i < skb_shinfo(skb)->nr_frags; ++i)
 		put_page(skb_frag_page(&skb_shinfo(skb)->frags[i]));
 	BUG_ON(skb_shinfo(skb)->frag_list);
@@ -104,6 +109,78 @@ void *__skb_pull(struct sk_buff *skb, unsigned int size)
 	skb->data += size;
 	skb->len -= size;
 	return skb->data;
+}
+
+void skb_trim(struct sk_buff *skb, unsigned int length)
+{
+	if (length >= skb->len)
+		return;
+	BUG_ON(skb->data_len);
+	skb->len = length;
+	skb->tail = skb_headroom(skb) + length;
+}
+
+int pskb_trim(struct sk_buff *skb, unsigned int length)
+{
+	struct skb_shared_info *shared = skb_shinfo(skb);
+
+	while (skb->data_len && length < skb->len) {
+		skb_frag_t *last = &shared->frags[shared->nr_frags - 1];
+		const unsigned int cut = min(skb->len - length, last->len);
+
+		last->len -= cut;
+		skb->len -= cut;
+		skb->data_len -= cut;
+		if (!last->len) {
+			put_page(last->page);
+			--shared->nr_frags;
+		}
+	}
+	skb_trim(skb, length);
+	return 0;
+}
+
+/* Frees the buffer when the zeros do not fit, as the driver expects. */
+int skb_put_padto(struct sk_buff *skb, unsigned int length)
+{
+	unsigned int more;
+
+	if (skb->len >= length)
+		return 0;
+	more = length - skb->len;
+	if (skb_tailroom(skb) < (int)more) {
+		kfree_skb(skb);
+		return -ENOMEM;
+	}
+	memset(__skb_put(skb, more), 0, more);
+	return 0;
+}
+
+void *__pskb_pull_tail(struct sk_buff *skb, int more)
+{
+	struct skb_shared_info *shared = skb_shinfo(skb);
+	unsigned int gone = 0, left = (unsigned int)more;
+
+	if (more < 0 || left > skb->data_len || left > skb->end - skb->tail ||
+	    skb_copy_bits(skb, (int)skb_headlen(skb), skb_tail_pointer(skb), more))
+		return NULL;
+	skb->tail += left;
+	skb->data_len -= left;
+	while (left) {
+		skb_frag_t *frag = &shared->frags[gone];
+		const unsigned int part = min(left, frag->len);
+
+		frag->offset += part;
+		frag->len -= part;
+		left -= part;
+		if (frag->len)
+			break;
+		put_page(frag->page);
+		++gone;
+	}
+	shared->nr_frags -= (u8)gone;
+	memmove(shared->frags, shared->frags + gone, shared->nr_frags * sizeof(shared->frags[0]));
+	return skb_tail_pointer(skb);
 }
 
 void skb_add_rx_frag(struct sk_buff *skb, int index, struct page *page, int offset, int size, unsigned int truesize)
@@ -207,35 +284,4 @@ __be16 eth_type_trans(struct sk_buff *skb, struct net_device *dev)
 		skb->pkt_type = memcmp(header->h_dest, dev->dev_addr, ETH_ALEN) ? PACKET_OTHERHOST : PACKET_HOST;
 	}
 	return ntohs(header->h_proto) >= 0x600 ? header->h_proto : htons(ETH_P_802_2);
-}
-
-/* The domain negotiates no offloads, so every header must describe a complete plain frame. */
-int virtio_net_hdr_tnl_from_skb(const struct sk_buff *skb, struct virtio_net_hdr_v1_hash_tunnel *header,
-				bool tunnel, bool little_endian, int vlan_bytes, bool data_valid, bool header_length)
-{
-	(void)little_endian, (void)vlan_bytes, (void)data_valid, (void)header_length;
-	if (tunnel || skb->ip_summed == CHECKSUM_PARTIAL || skb_is_gso(skb))
-		return -EINVAL;
-	memset(&header->hash_hdr.hdr, 0, sizeof(header->hash_hdr.hdr));
-	return 0;
-}
-
-int virtio_net_hdr_tnl_to_skb(struct sk_buff *skb, const struct virtio_net_hdr_v1_hash_tunnel *header,
-			      bool ethernet, bool tunnel, bool tunnel_csum, bool little_endian)
-{
-	const struct virtio_net_hdr_v1 *plain = &header->hash_hdr.hdr;
-
-	(void)skb, (void)ethernet, (void)tunnel_csum, (void)little_endian;
-	return tunnel || plain->gso_type != VIRTIO_NET_HDR_GSO_NONE || plain->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM
-		? -EINVAL : 0;
-}
-
-int virtio_net_handle_csum_offload(struct sk_buff *skb, const struct virtio_net_hdr *header, bool tunnel_csum)
-{
-	(void)tunnel_csum;
-	if (header->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
-		return -EINVAL;
-	if (header->flags & VIRTIO_NET_HDR_F_DATA_VALID)
-		skb->ip_summed = CHECKSUM_UNNECESSARY;
-	return 0;
 }

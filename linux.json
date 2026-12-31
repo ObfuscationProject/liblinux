@@ -2,11 +2,44 @@
   "version": "6.18.68",
   "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.xz",
   "sha256": "9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b",
+  "drivers": {
+    "virtio_net": {
+      "bus": "virtio",
+      "files": "drivers/net/virtio_net."
+    },
+    "e1000e": {
+      "bus": "pci",
+      "files": "drivers/net/ethernet/intel/e1000e/"
+    }
+  },
   "files": {
     "drivers/net/virtio_net.c": "d570fafbef3e21b1c9a3d9ff8c133957495c05fc084628ede2e0ba09144e55c7",
     "include/uapi/linux/virtio_net.h": "44745f0d08b304a37ee2aa07b34e273c980d05b77c5f505a3e42570a7cb2e280",
     "include/uapi/linux/virtio_ids.h": "e9957fd3ce022c978b4d06e6e222e74d9cb4697d17cda4001608b635c9516c0f",
     "include/uapi/linux/virtio_config.h": "00291a2835f3011b420077c8bddb5bfacfc65b982a8c85e29d5574dee8913ebd",
-    "include/uapi/linux/virtio_types.h": "3a6bf6debdb7873b234ca57693a61a77b6b43c68b90d60bfc14ae5fcce5d6d09"
+    "include/uapi/linux/virtio_types.h": "3a6bf6debdb7873b234ca57693a61a77b6b43c68b90d60bfc14ae5fcce5d6d09",
+    "drivers/net/ethernet/intel/e1000e/80003es2lan.c": "9de87341a098b53d2e1bd49f273b9702ef91185729a57d5fc2b4c7f25bec7e50",
+    "drivers/net/ethernet/intel/e1000e/80003es2lan.h": "9ed1e0a2d99b2c3ee5c687ccecc77895bb22e5326381dcf7828847a844e3703c",
+    "drivers/net/ethernet/intel/e1000e/82571.c": "b900361ee762bce852b6283fd636cc1c94736f1175736628d473eaecb1e3320d",
+    "drivers/net/ethernet/intel/e1000e/82571.h": "0a2450cae941b014b86a31af2f3ced25330038c722fadd1b8acb405d1950ae38",
+    "drivers/net/ethernet/intel/e1000e/defines.h": "2f1000c156609dc033e079595b36201dd8afdda5f2eefa2aa8136629f8cb93d6",
+    "drivers/net/ethernet/intel/e1000e/e1000.h": "84520621876ba4e1e61e7f72639367a9da9403265c8bc9663a5bb2bd4e467498",
+    "drivers/net/ethernet/intel/e1000e/e1000e_trace.h": "8c5ed67b92407c4550c034f74b69ee9b923d9942f37ac3698b1ee7afc715b602",
+    "drivers/net/ethernet/intel/e1000e/ethtool.c": "f121fa7f7fa6973a1576b39246737ae6415d0f56be134568def7875ecb8a0d0d",
+    "drivers/net/ethernet/intel/e1000e/hw.h": "dc445129685c031290c5fc3993397acaee5db935350050b538cf071f9957c615",
+    "drivers/net/ethernet/intel/e1000e/ich8lan.c": "1f1dc9656a31caa0d2540f6481078941bf4957f034aa0d324ee81eba02cffb82",
+    "drivers/net/ethernet/intel/e1000e/ich8lan.h": "1740953124712287bce427e567ded42650de7488cd10ca8efcf148e65e69e5d3",
+    "drivers/net/ethernet/intel/e1000e/mac.c": "7b2c5d5676660fc94f09d615cc517c01315f58befa70311f4d9e1cde9d686050",
+    "drivers/net/ethernet/intel/e1000e/mac.h": "777da9f0d17de07a19980bd6028169d7b3638be0f742760f54c033c252f8303d",
+    "drivers/net/ethernet/intel/e1000e/manage.c": "bb66d36d470c503df247eebf0d2c976ec3d72197d788cc2caa6cd6a5aeee7737",
+    "drivers/net/ethernet/intel/e1000e/manage.h": "96d855151edf4822f841abcb098e6efc5341d6cdfc35e7a8f37938e74b40082a",
+    "drivers/net/ethernet/intel/e1000e/netdev.c": "c165d4835d62beab6be8655ab5209638db389d42048bc20fb0ab7698b5baa002",
+    "drivers/net/ethernet/intel/e1000e/nvm.c": "ee30e2fd2ed6464404b92ffc120cea9d1937a696878a37244d30ace179a88cda",
+    "drivers/net/ethernet/intel/e1000e/nvm.h": "b6714f02335fbfd864b364b44b6a8c8176bf947f965faed479f4db15bc1e9ec7",
+    "drivers/net/ethernet/intel/e1000e/param.c": "49cfaa11457b101626230d8a5c70cca82e29ddada54641284674863543c703fb",
+    "drivers/net/ethernet/intel/e1000e/phy.c": "9be29547dd94354cfd5b55160ca36c1b5ffef49ffd14294f6defb0b3d04c81ad",
+    "drivers/net/ethernet/intel/e1000e/phy.h": "08ad67fb4d47bc9bcf985cad117f84571ab0498057347b2a7187c27a9639a022",
+    "drivers/net/ethernet/intel/e1000e/ptp.c": "17b20129544de3f6df8b3c9865e5fd3aa6d46ccaa5c67aadf04c9e9cb2f8c5f9",
+    "drivers/net/ethernet/intel/e1000e/regs.h": "d88b2d94c0e44ea791b01a9958788bd43993f39e41fa19a102313fef5420c45f"
   }
 }

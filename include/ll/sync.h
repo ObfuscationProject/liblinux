@@ -96,6 +96,23 @@ static inline bool test_bit(long bit, const volatile unsigned long *bits)
 	return (bits[bit / 64] >> (bit % 64)) & 1;
 }
 
+static inline bool test_and_set_bit(long bit, volatile unsigned long *bits)
+{
+	return (__atomic_fetch_or(&bits[bit / 64], 1ul << (bit % 64), __ATOMIC_SEQ_CST) >> (bit % 64)) & 1;
+}
+static inline unsigned long ll_next_bit(const unsigned long *bits, unsigned long count, unsigned long from)
+{
+	while (from < count && !test_bit((long)from, bits))
+		++from;
+	return from;
+}
+#define for_each_set_bit(bit, bits, count) \
+	for ((bit) = ll_next_bit(bits, count, 0); (bit) < (count); (bit) = ll_next_bit(bits, count, (bit) + 1))
+#define __set_bit(bit, bits) set_bit(bit, bits)
+#define __clear_bit(bit, bits) clear_bit(bit, bits)
+#define BITS_PER_LONG 64
+#define BITS_TO_LONGS(count) DIV_ROUND_UP(count, BITS_PER_LONG)
+
 typedef struct {
 	bool taken;
 } spinlock_t;
@@ -105,13 +122,16 @@ struct mutex {
 
 void ll_lock(bool *taken);
 void ll_unlock(bool *taken);
+/* The same, and no sleep until the unlock. */
+void ll_spin_lock(bool *taken);
+void ll_spin_unlock(bool *taken);
 /* Soft interrupts are held back while the count is not zero. */
 void local_bh_disable(void);
 void local_bh_enable(void);
 
 #define spin_lock_init(lock) ((void)((lock)->taken = false))
-#define spin_lock(lock) ll_lock(&(lock)->taken)
-#define spin_unlock(lock) ll_unlock(&(lock)->taken)
+#define spin_lock(lock) ll_spin_lock(&(lock)->taken)
+#define spin_unlock(lock) ll_spin_unlock(&(lock)->taken)
 #define spin_lock_bh(lock) do { local_bh_disable(); spin_lock(lock); } while (0)
 #define spin_unlock_bh(lock) do { spin_unlock(lock); local_bh_enable(); } while (0)
 #define mutex_init(lock) ((void)((lock)->taken = false))
@@ -121,6 +141,35 @@ void local_bh_enable(void);
 #define cpu_relax() barrier()
 /* A driver may call this in a loop that waits for its device. The supervisor sees the call. */
 void cond_resched(void);
+
+/* Handlers run only from the worker's loop, so masking them changes nothing. */
+#define spin_lock_irqsave(lock, flags) do { (flags) = 0; spin_lock(lock); } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); spin_unlock(lock); } while (0)
+#define spin_lock_irq(lock) spin_lock(lock)
+#define spin_unlock_irq(lock) spin_unlock(lock)
+#define DEFINE_MUTEX(name) struct mutex name = { false }
+#define DEFINE_SPINLOCK(name) spinlock_t name = { false }
+#define might_sleep() barrier()
+
+/* Order of accesses to memory that a device shares. */
+#if defined(__aarch64__)
+#define mb() __asm__ volatile("dsb sy" ::: "memory")
+#define rmb() __asm__ volatile("dsb ld" ::: "memory")
+#define wmb() __asm__ volatile("dsb st" ::: "memory")
+#define dma_rmb() __asm__ volatile("dmb oshld" ::: "memory")
+#define dma_wmb() __asm__ volatile("dmb oshst" ::: "memory")
+#define smp_mb() __asm__ volatile("dmb ish" ::: "memory")
+#else
+#define mb() __asm__ volatile("mfence" ::: "memory")
+#define rmb() __asm__ volatile("lfence" ::: "memory")
+#define wmb() __asm__ volatile("sfence" ::: "memory")
+#define dma_rmb() barrier()
+#define dma_wmb() barrier()
+#define smp_mb() __asm__ volatile("lock; addl $0,-4(%%rsp)" ::: "memory", "cc")
+#endif
+#define smp_rmb() dma_rmb()
+#define smp_wmb() dma_wmb()
+#define prefetch(address) __builtin_prefetch(address)
 
 /* No reader can be suspended while an update runs, so a grace period is always over. */
 #define rcu_read_lock() barrier()
@@ -204,10 +253,28 @@ int cpuhp_state_remove_instance_nocalls(enum cpuhp_state state, struct hlist_nod
 #define HZ 100
 extern volatile unsigned long jiffies;
 #define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_before(a, b) time_after(b, a)
+#define time_after_eq(a, b) (!time_before(a, b))
+#define msecs_to_jiffies(ms) DIV_ROUND_UP((unsigned long)(ms), 1000 / HZ)
+/* The next whole second, so that slow timers meet. */
+#define round_jiffies(ticks) (DIV_ROUND_UP(ticks, HZ) * HZ)
 static inline unsigned int jiffies_to_usecs(unsigned long ticks)
 {
 	return (unsigned int)(ticks * (1000000 / HZ));
 }
+
+/* A soft interrupt at a time. Its function never sleeps. */
+struct timer_list {
+	struct list_head entry;
+	void (*function)(struct timer_list *timer);
+	unsigned long expires;
+};
+void ll_timer_setup(struct timer_list *timer, void (*function)(struct timer_list *timer));
+#define timer_setup(timer, function, flags) ((void)(flags), ll_timer_setup(timer, function))
+#define timer_container_of(variable, timer, field) container_of(timer, __typeof__(*(variable)), field)
+int mod_timer(struct timer_list *timer, unsigned long expires);
+int timer_delete_sync(struct timer_list *timer);
+#define timer_pending(timer) (!list_empty(&(timer)->entry))
 
 struct work_struct;
 typedef void (*work_func_t)(struct work_struct *work);

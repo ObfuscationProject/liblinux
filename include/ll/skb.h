@@ -8,6 +8,12 @@
 #define MAX_SKB_FRAGS 17
 #define NET_SKB_PAD 64
 #define NET_IP_ALIGN 0
+#define ETH_ZLEN 60
+#define ETH_FCS_LEN 4
+#define VLAN_ETH_HLEN 18
+#define VLAN_ETH_FRAME_LEN 1518
+#define VLAN_N_VID 4096
+#define VLAN_VID_MASK 0x0fff
 #define ETH_ALEN 6
 #define ETH_HLEN 14
 #define ETH_DATA_LEN 1500
@@ -18,6 +24,8 @@
 #define VLAN_HLEN 4
 #define ETH_P_IP 0x0800
 #define ETH_P_IPV6 0x86dd
+#define ETH_P_8021Q 0x8100
+#define ETH_P_1588 0x88f7
 #define ETH_P_802_3 0x0001
 #define ETH_P_802_2 0x0004
 
@@ -38,8 +46,16 @@ typedef struct skb_frag {
 #define SKB_GSO_UDP_L4 BIT(17)
 
 struct sk_buff;
+/* When a device sent or received a frame, and how a driver marks one that waits for it. */
+struct skb_shared_hwtstamps {
+	ktime_t hwtstamp;
+};
+#define SKBTX_HW_TSTAMP BIT(0)
+#define SKBTX_IN_PROGRESS BIT(2)
+
 struct skb_shared_info {
-	u8 nr_frags, flags;
+	u8 nr_frags, flags, tx_flags;
+	struct skb_shared_hwtstamps hwtstamps;
 	u16 gso_size, gso_segs;
 	u32 gso_type;
 	u32 xdp_frags_size;
@@ -72,8 +88,12 @@ struct sk_buff {
 	char cb[48] __aligned(8);
 	unsigned int len, data_len, truesize;
 	u32 hash;
-	u16 queue_mapping, network_header, mac_header, csum_start, csum_offset;
-	__be16 protocol;
+	u16 queue_mapping, network_header, transport_header, mac_header, csum_start, csum_offset, vlan_tci;
+	__be16 protocol, vlan_proto;
+	bool vlan_present, no_fcs;
+	/* A frame of the native side, which waits for the news that it was sent. */
+	bool native;
+	__wsum csum;
 	u8 ip_summed, csum_level, pkt_type, encapsulation;
 	/* The linear part came from a page fragment and goes back with put_page. */
 	bool head_frag;
@@ -92,6 +112,8 @@ void kfree_skb(struct sk_buff *skb);
 #define consume_skb(skb) kfree_skb(skb)
 #define dev_kfree_skb(skb) kfree_skb(skb)
 #define dev_kfree_skb_any(skb) kfree_skb(skb)
+#define dev_consume_skb_any(skb) kfree_skb(skb)
+#define dev_kfree_skb_irq(skb) kfree_skb(skb)
 #define napi_consume_skb(skb, budget) ((void)(budget), kfree_skb(skb))
 
 #define skb_shinfo(skb) ((struct skb_shared_info *)((skb)->head + (skb)->end))
@@ -117,9 +139,36 @@ void *__skb_put(struct sk_buff *skb, unsigned int size);
 void *skb_put_data(struct sk_buff *skb, const void *data, unsigned int size);
 void *__skb_push(struct sk_buff *skb, unsigned int size);
 void *__skb_pull(struct sk_buff *skb, unsigned int size);
+/* Cuts a buffer to length, or fills a short one with zeros. */
+void skb_trim(struct sk_buff *skb, unsigned int length);
+int pskb_trim(struct sk_buff *skb, unsigned int length);
+int skb_put_padto(struct sk_buff *skb, unsigned int length);
+/* Makes the first size bytes linear. */
+void *__pskb_pull_tail(struct sk_buff *skb, int more);
+static inline bool pskb_may_pull(struct sk_buff *skb, unsigned int size)
+{
+	return size <= skb_headlen(skb) || (size <= skb->len && __pskb_pull_tail(skb, (int)(size - skb_headlen(skb))));
+}
+static inline struct sk_buff *skb_get(struct sk_buff *skb)
+{
+	refcount_inc(&skb->users);
+	return skb;
+}
+#define skb_copy_to_linear_data(skb, from, size) ((void)memcpy((skb)->data, from, size))
+#define skb_copy_to_linear_data_offset(skb, offset, from, size) ((void)memcpy((skb)->data + (offset), from, size))
+struct sk_buff *ll_netdev_alloc_skb(struct net_device *dev, unsigned int size, gfp_t flags);
+#define __netdev_alloc_skb_ip_align(dev, size, flags) ll_netdev_alloc_skb(dev, size, flags)
+#define netdev_alloc_skb_ip_align(dev, size) ll_netdev_alloc_skb(dev, size, GFP_ATOMIC)
+#define netdev_alloc_skb(dev, size) ll_netdev_alloc_skb(dev, size, GFP_ATOMIC)
 /* Buffers are never cloned here. */
+#define skb_cow_head(skb, room) ((void)(room), (void)(skb), 0)
 #define skb_header_cloned(skb) ((void)(skb), 0)
 #define skb_is_gso(skb) (skb_shinfo(skb)->gso_size != 0)
+#define skb_is_gso_v6(skb) ((skb_shinfo(skb)->gso_type & SKB_GSO_TCPV6) != 0)
+#define skb_checksum_none_assert(skb) ((void)((skb)->ip_summed = CHECKSUM_NONE))
+#define skb_checksum_start_offset(skb) ((int)(skb)->csum_start - (int)skb_headroom(skb))
+#define skb_hwtstamps(skb) (&skb_shinfo(skb)->hwtstamps)
+#define skb_tstamp_tx(skb, stamps) ((void)(skb), (void)(stamps))
 
 #define skb_frag_page(frag) ((frag)->page)
 #define skb_frag_size(frag) ((frag)->len)
@@ -131,6 +180,11 @@ static inline void skb_frag_fill_page_desc(skb_frag_t *frag, struct page *page, 
 	frag->offset = (u32)offset;
 	frag->len = (u32)size;
 }
+#define skb_fill_page_desc(skb, index, page, offset, size) \
+	((void)(skb_shinfo(skb)->nr_frags = (u8)((index) + 1)), \
+	 skb_frag_fill_page_desc(&skb_shinfo(skb)->frags[index], page, offset, size))
+#define skb_frag_dma_map(dev, frag, offset, size, direction) \
+	dma_map_page(dev, (frag)->page, (frag)->offset + (offset), size, direction)
 void skb_add_rx_frag(struct sk_buff *skb, int index, struct page *page, int offset, int size, unsigned int truesize);
 void skb_coalesce_rx_frag(struct sk_buff *skb, int index, int size, unsigned int truesize);
 bool skb_can_coalesce(struct sk_buff *skb, int index, const struct page *page, int offset);
@@ -148,6 +202,16 @@ static inline void skb_set_hash(struct sk_buff *skb, u32 hash, enum pkt_hash_typ
 	((void)((skb)->network_header = (u16)((skb)->data - (skb)->head + (offset))))
 #define skb_reset_mac_header(skb) ((void)((skb)->mac_header = (u16)((skb)->data - (skb)->head)))
 #define skb_metadata_set(skb, size) BUG_ON((size) != 0)
+
+#define skb_reset_network_header(skb) ((void)((skb)->network_header = (u16)((skb)->data - (skb)->head)))
+#define skb_reset_transport_header(skb) ((void)((skb)->transport_header = (u16)((skb)->data - (skb)->head)))
+
+/* A tag that the device took off a received frame. The native side gets it back in the frame. */
+#define skb_vlan_tag_present(skb) ((skb)->vlan_present)
+#define skb_vlan_tag_get(skb) ((skb)->vlan_tci)
+#define __vlan_hwaccel_put_tag(skb, protocol, tag) \
+	((void)((skb)->vlan_proto = (protocol), (skb)->vlan_tci = (tag), (skb)->vlan_present = true))
+#define vlan_get_protocol(skb) ((skb)->protocol)
 
 /* No sockets, routes, connection tracking or time stamps on this side of the exchange. */
 #define skb_orphan(skb) ((void)(skb))

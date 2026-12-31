@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the pinned Linux release, build a driver from it with the runtime, and test the pair.
+"""Fetch the pinned Linux release, build its drivers with the runtime, and test the pairs.
 
 The Linux files stay below the build directory. None of them is changed or belongs to this repository.
 """
@@ -19,7 +19,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = json.loads((ROOT / "linux.json").read_bytes())
-DRIVER = "drivers/net/virtio_net.c"
+BUSES = ("virtio", "pci")
 TARGETS = {
     "x86_64": ["-mno-red-zone", "-mcmodel=small"],
     "aarch64": ["-mgeneral-regs-only", "-mno-outline-atomics"],
@@ -50,6 +50,10 @@ def fetch(archives: Path) -> Path:
     return path
 
 
+def pinned(tree: Path) -> bool:
+    return all((tree / name).is_file() and digest(tree / name) == pin for name, pin in PIN["files"].items())
+
+
 def unpack(archives: Path, tree: Path) -> Path:
     """Only the listed files, each checked against its own pin."""
     missing = [name for name, pin in PIN["files"].items() if not (tree / name).is_file() or digest(tree / name) != pin]
@@ -67,65 +71,119 @@ def unpack(archives: Path, tree: Path) -> Path:
                     wanted.remove(member.name)
                     if not wanted:
                         break
-    for name, pin in PIN["files"].items():
-        if digest(tree / name) != pin:
-            raise ValueError(f"{name} does not match its pin")
+    if not pinned(tree):
+        raise ValueError("a Linux file does not match its pin")
     return tree
 
 
-def compile_all(cc: str, flags: list[str], tree: Path, out: Path) -> list[Path]:
+def sources(driver: str, tree: Path) -> list[Path]:
+    """The runtime with the bus of this driver, and the files of the driver."""
+    unused = {f"{bus}.c" for bus in BUSES} - {PIN["drivers"][driver]["bus"] + ".c"}
+    return [*(path for path in sorted((ROOT / "src").glob("*.c")) if path.name not in unused),
+            *(tree / name for name in PIN["files"] if name.startswith(PIN["drivers"][driver]["files"]) and name.endswith(".c"))]
+
+
+def compile_all(cc: str, flags: list[str], driver: str, tree: Path, out: Path) -> list[Path]:
     out.mkdir(parents=True, exist_ok=True)
     # Of Linux's own headers only the BSD-licensed description of the device is visible.
     include = ["-I", ROOT / "include", "-I", ROOT / "exchange", "-I", tree / "include", "-I", tree / "include/uapi"]
 
     def build(source: Path) -> Path:
         imported = source.is_relative_to(tree)
-        target = out / (source.stem + ".o")
+        target = out / (("driver-" if imported else "") + source.stem + ".o")
         subprocess.run([cc, *COMMON, *(IMPORTED if imported else []), *flags, *include,
-                        f'-DKBUILD_MODNAME="{source.stem}"', "-c", source, "-o", target], check=True)
+                        f'-DKBUILD_MODNAME="{driver}"', "-c", source, "-o", target], check=True)
         return target
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        return list(pool.map(build, [*sorted((ROOT / "src").glob("*.c")), tree / DRIVER]))
+        return list(pool.map(build, sources(driver, tree)))
 
 
-def manifest(arch: str) -> bytes:
+def symbol(program: Path, name: str) -> bytes:
+    """The bytes of an object in a 64-bit little-endian ELF file with names."""
+    data = program.read_bytes()
+    table, size, count = struct.unpack_from("<Q", data, 40)[0], *struct.unpack_from("<HH", data, 58)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, table + i * size) for i in range(count)]
+    for section in sections:
+        if section[1] != 2:
+            continue
+        names = sections[section[6]][4]
+        for at in range(section[4], section[4] + section[5], 24):
+            text, _, _, home, value, length = struct.unpack_from("<IBBHQQ", data, at)
+            if data[names + text:data.index(0, names + text)].decode() == name and 0 < home < count:
+                start = sections[home][4] + value - sections[home][3]
+                return data[start:start + length]
+    raise ValueError(f"{program} has no {name}")
+
+
+def matches(program: Path) -> list[bytes]:
+    """Every function that the driver names in its table, as the package lists them for the kernel."""
+    table, found = symbol(program, "ll_table_pci"), []
+    any_id = 0xffffffff
+    # struct pci_device_id of include/ll/pci.h
+    for vendor, device, subvendor, subdevice, code, mask in struct.iter_unpack("<6I16x", table):
+        if not (vendor or device or subvendor or mask):
+            break
+        if any_id in (vendor, device) or (subvendor == any_id) != (subdevice == any_id):
+            raise ValueError("the exchange has no wildcard for half of an identity")
+        subsystem = any_id if subvendor == any_id else subvendor | subdevice << 16
+        found.append(struct.pack("<4I", vendor | device << 16, subsystem, code, mask))
+    if not 0 < len(found) <= 256:
+        raise ValueError(f"{program} names {len(found)} functions")
+    return found
+
+
+def manifest(arch: str, bus: str, program: Path) -> bytes:
     """What the image needs. The kernel documents the sixteen words in docs/modules/liblinux.md."""
-    magic, major, minor, page, network, heap = 0x58454c4c, 1, 3, 4096, 2, 256
-    machine, transport, device = {"x86_64": (62, 8, 0x10411af4), "aarch64": (183, 0, 1)}[arch]
-    queue_depth, tick, vectors, receive_credit, transmit_credit = 8, 10_000_000, 4, 64, 1
-    return struct.pack("<16I", magic, major, minor, machine, page, network, transport, device, heap, queue_depth,
-                       tick, vectors, receive_credit, transmit_credit, 0, 0)
+    magic, major, page, queue_depth, tick, vectors, transmit_credit = 0x58454c4c, 1, 4096, 8, 10_000_000, 4, 1
+    machine, virtio, device = {"x86_64": (62, 8, 0x10411af4), "aarch64": (183, 0, 1)}[arch]
+    if bus == "virtio":
+        minor, services, heap, receive_credit = 3, 2, 256, 64
+        return struct.pack("<16I", magic, major, minor, machine, page, services, virtio, device, heap, queue_depth,
+                           tick, vectors, receive_credit, transmit_credit, 0, 0)
+    # A PCI function with an Ethernet service: heap in pages, image limit in pages.
+    found = matches(program)
+    minor, services, run, heap, image_pages = 4, 4 | 8, 65536, 1024, 256
+    return struct.pack("<16I", magic, major, minor, machine, page, services, len(found), run, heap, 0, tick, vectors,
+                       image_pages, 1, 0, 0) + b"".join(found)
 
 
 def test(args: argparse.Namespace) -> None:
     tree = unpack(args.archives, args.build / "linux")
-    out = args.build / ("host-sanitized" if args.sanitize else "host")
-    flags = ["-g", "-O1", *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else [])]
-    objects = compile_all(args.cc, [*flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE"], tree, out)
-    subprocess.run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags, "-I", ROOT / "exchange",
-                    ROOT / "tests/host.c", *objects, "-o", out / "test"], check=True)
-    subprocess.run([out / "test"], check=True, timeout=300)
+    for driver, about in PIN["drivers"].items():
+        if args.driver not in (None, driver):
+            continue
+        out = args.build / ("host-sanitized" if args.sanitize else "host") / driver
+        flags = ["-g", "-O1", *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else [])]
+        objects = compile_all(args.cc, [*flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE"], driver, tree, out)
+        subprocess.run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags, "-I", ROOT / "exchange",
+                        ROOT / "tests" / f"{about['bus']}.c", *objects, "-o", out / "test"], check=True)
+        subprocess.run([out / "test"], check=True, timeout=300)
 
 
 def image(args: argparse.Namespace) -> None:
-    """The driver and the runtime as one image that the kernel's domain loader admits."""
+    """Each driver and the runtime as one image that the kernel's domain loader admits."""
     tree = unpack(args.archives, args.build / "linux")
-    out = args.build / args.arch
-    objects = compile_all(args.prefix + "gcc", ["-O2", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-                                               "-fno-asynchronous-unwind-tables", "-ffunction-sections",
-                                               "-fdata-sections", *TARGETS[args.arch]], tree, out)
-    program = out / f"{Path(DRIVER).stem}.elf"
-    link = [args.prefix + "ld", "-static", "--no-undefined", "--gc-sections", "--build-id=none", "-z", "noexecstack",
-            "-z", "max-page-size=4096", "-T", ROOT / "exchange/liblinux/program.ld"]
-    # The first has the names for a debugger, the second is what the kernel loads.
-    subprocess.run([*link, "-o", program.with_suffix(".debug"), *objects], check=True)
-    subprocess.run([*link, "-s", "-o", program, *objects], check=True)
-    # The kernel reads the manifest first. A distribution puts the package in its boot archive.
-    package = program.with_suffix(".okdrv")
-    data = manifest(args.arch) + program.read_bytes()
-    package.write_bytes(data)
-    print(f"liblinux package={args.arch} bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} file={package}")
+    for driver, about in PIN["drivers"].items():
+        if args.driver not in (None, driver):
+            continue
+        out = args.build / args.arch / driver
+        objects = compile_all(args.prefix + "gcc", ["-O2", "-fno-pic", "-fno-pie", "-fno-stack-protector",
+                                                   "-fno-asynchronous-unwind-tables", "-ffunction-sections",
+                                                   "-fdata-sections", *TARGETS[args.arch]], driver, tree, out)
+        program = args.build / args.arch / f"{driver}.elf"
+        named = program.with_suffix(".debug")
+        link = [args.prefix + "ld", "-static", "--no-undefined", "--gc-sections", "--build-id=none", "-z",
+                "noexecstack", "-z", "max-page-size=4096", "-T", ROOT / "exchange/liblinux/program.ld"]
+        # The first has the names for a debugger, the second is what the kernel loads.
+        subprocess.run([*link, "-o", named, *objects], check=True)
+        subprocess.run([*link, "-s", "-o", program, *objects], check=True)
+        # The kernel reads the manifest first. A distribution puts the package in its boot archive.
+        package = program.with_suffix(".okdrv")
+        data = manifest(args.arch, about["bus"], named) + program.read_bytes()
+        package.write_bytes(data)
+        print(f"liblinux package={driver} arch={args.arch} bytes={len(data)} "
+              f"sha256={hashlib.sha256(data).hexdigest()} file={package}")
 
 
 def main() -> None:
@@ -141,6 +199,8 @@ def main() -> None:
     target.add_argument("--arch", choices=sorted(TARGETS), required=True)
     target.add_argument("--prefix", required=True, help="for example /opt/tc/x86_64-elf/bin/x86_64-elf-")
     target.set_defaults(run=image)
+    for command in (host, target):
+        command.add_argument("--driver", choices=sorted(PIN["drivers"]), help="only this one")
     args = parser.parse_args()
     args.run(args)
 

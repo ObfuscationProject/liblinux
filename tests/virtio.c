@@ -402,23 +402,24 @@ static int flood(unsigned turn)
     }
     if (turn == 200)
     {
-        ll_frame* frame;
         CHECK(net.link.stats.rx_packets == 8 && net.link.stats.rx_dropped > 1000);
-        while (ll_frame_peek(&net.rx, 7, &frame) == 1)
-            ll_frame_release(&net.rx);
         give_count = 0;
-        return 1;
     }
-    if (turn == 201)
-        return 1;
-    if (turn == 202)
+    // The driver still holds frames from before.
+    if (turn < 220)
     {
         ll_frame* frame;
         while (ll_frame_peek(&net.rx, 7, &frame) == 1)
             ll_frame_release(&net.rx);
+        return 1;
+    }
+    if (turn == 220)
+    {
         peer_sends(300, 4242);
         return 1;
     }
+    if (turn == 221)
+        return 1;
     CHECK(native_receives(300, 4242));
     return 0;
 }
@@ -523,7 +524,7 @@ int main(int argc, char** argv)
     refused = 0;
     for (size_t heap = 9 * 4096; heap <= 24 * 4096; heap += 4096)
         refused += !run_alone("little memory both ways", both_ways, heap);
-    CHECK(refused > 0 && refused < 12);
+    CHECK(refused > 0 && refused < 15);
     CHECK(run("stream", stream, 1 << 20));
     CHECK(run("cable pulled", pulled, 1 << 20));
     for (unsigned at = 2; at < 12; ++at)

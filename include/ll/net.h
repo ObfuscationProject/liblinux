@@ -4,6 +4,7 @@
 #define LL_NET_H
 
 #include "device.h"
+#include "pm.h"
 #include "skb.h"
 
 #define IP_MAX_MTU 0xffffu
@@ -26,6 +27,13 @@
 #define NETIF_F_RXHASH BIT_ULL(13)
 #define NETIF_F_GRO_HW BIT_ULL(14)
 #define NETIF_F_HW_VLAN_CTAG_FILTER BIT_ULL(15)
+#define NETIF_F_HW_VLAN_CTAG_RX BIT_ULL(16)
+#define NETIF_F_HW_VLAN_CTAG_TX BIT_ULL(17)
+#define NETIF_F_RXFCS BIT_ULL(18)
+#define NETIF_F_RXALL BIT_ULL(19)
+#define NETIF_F_LRO BIT_ULL(20)
+#define NETIF_F_GSO BIT_ULL(21)
+#define NETIF_F_GRO BIT_ULL(22)
 #define NETIF_F_CSUM_MASK (NETIF_F_HW_CSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM)
 
 #define IFF_UP BIT(0)
@@ -35,6 +43,8 @@
 #define IFF_UNICAST_FLT BIT(0)
 #define IFF_LIVE_ADDR_CHANGE BIT(1)
 #define IFF_TX_SKB_NO_LINEAR BIT(2)
+#define IFF_SUPP_NOFCS BIT(3)
+#define IFNAMSIZ 16
 
 typedef enum {
 	NETDEV_TX_OK = 0,
@@ -46,6 +56,8 @@ struct ethtool_ops;
 struct netdev_stat_ops;
 struct xdp_metadata_ops;
 struct netdev_bpf;
+struct ifreq;
+struct kernel_hwtstamp_config;
 struct xdp_frame;
 struct netlink_ext_ack;
 struct bpf_prog;
@@ -59,7 +71,15 @@ struct sockaddr {
 
 struct rtnl_link_stats64 {
 	u64 rx_packets, tx_packets, rx_bytes, tx_bytes, rx_errors, tx_errors, rx_dropped, tx_dropped;
-	u64 rx_length_errors, rx_frame_errors, tx_fifo_errors;
+	u64 multicast, collisions, rx_length_errors, rx_over_errors, rx_crc_errors, rx_frame_errors, rx_fifo_errors;
+	u64 rx_missed_errors, tx_aborted_errors, tx_carrier_errors, tx_fifo_errors, tx_heartbeat_errors;
+	u64 tx_window_errors;
+};
+struct net_device_stats {
+	unsigned long rx_packets, tx_packets, rx_bytes, tx_bytes, rx_errors, tx_errors, rx_dropped, tx_dropped;
+	unsigned long multicast, collisions, rx_length_errors, rx_over_errors, rx_crc_errors, rx_frame_errors;
+	unsigned long rx_fifo_errors, rx_missed_errors, tx_aborted_errors, tx_carrier_errors, tx_fifo_errors;
+	unsigned long tx_heartbeat_errors, tx_window_errors;
 };
 struct ll_net_counters {
 	unsigned long rx_length_errors, rx_frame_errors, rx_dropped, tx_dropped, tx_fifo_errors;
@@ -92,6 +112,8 @@ struct napi_struct {
 	int (*poll)(struct napi_struct *napi, int budget);
 	int weight;
 	unsigned int napi_id;
+	/* It handles sent frames only. */
+	bool sends;
 	bool enabled, scheduled, missed, added;
 };
 
@@ -108,7 +130,10 @@ struct net_device {
 	unsigned int flags, priv_flags, mtu, min_mtu, max_mtu;
 	unsigned int num_tx_queues, real_num_tx_queues, num_rx_queues, real_num_rx_queues;
 	u16 needed_headroom;
-	u8 addr_len, dev_addr[ETH_ALEN];
+	u8 addr_len, dev_addr[ETH_ALEN], perm_addr[ETH_ALEN];
+	int irq, watchdog_timeo;
+	unsigned long mem_start, mem_end, state;
+	struct net_device_stats stats;
 	bool registered, running, present, carrier, more;
 	struct ll_net_counters counters;
 	struct ll_addr_list unicast, multicast;
@@ -133,13 +158,28 @@ struct net_device_ops {
 	int (*ndo_xsk_wakeup)(struct net_device *dev, u32 queue, u32 flags);
 	netdev_features_t (*ndo_features_check)(struct sk_buff *skb, struct net_device *dev, netdev_features_t features);
 	int (*ndo_get_phys_port_name)(struct net_device *dev, char *name, size_t size);
+	int (*ndo_change_mtu)(struct net_device *dev, int mtu);
+	int (*ndo_eth_ioctl)(struct net_device *dev, struct ifreq *request, int command);
+	int (*ndo_hwtstamp_get)(struct net_device *dev, struct kernel_hwtstamp_config *config);
+	int (*ndo_hwtstamp_set)(struct net_device *dev, struct kernel_hwtstamp_config *config,
+				struct netlink_ext_ack *ack);
+	netdev_features_t (*ndo_fix_features)(struct net_device *dev, netdev_features_t features);
 	int (*ndo_set_features)(struct net_device *dev, netdev_features_t features);
 	void (*ndo_tx_timeout)(struct net_device *dev, unsigned int queue);
 };
 
+/* Settings of hardware time stamps. */
+struct kernel_hwtstamp_config {
+	int flags, tx_type, rx_filter;
+};
+netdev_features_t passthru_features_check(struct sk_buff *skb, struct net_device *dev, netdev_features_t features);
+struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev, struct rtnl_link_stats64 *stats);
+
+#define alloc_etherdev(size) alloc_etherdev_mq(size, 1)
 struct net_device *alloc_etherdev_mq(int private_size, unsigned int queues);
 void free_netdev(struct net_device *dev);
 int register_netdevice(struct net_device *dev);
+int register_netdev(struct net_device *dev);
 void unregister_netdev(struct net_device *dev);
 #define SET_NETDEV_DEV(net, device) ((void)((net)->dev.parent = (device)))
 static inline void *netdev_priv(const struct net_device *dev)
@@ -152,15 +192,18 @@ extern struct mutex ll_rtnl;
 #define rtnl_unlock() mutex_unlock(&ll_rtnl)
 #define rtnl_dereference(pointer) (pointer)
 
-#define netdev_err(net, ...) ll_log(__VA_ARGS__)
-#define netdev_warn(net, ...) ll_log(__VA_ARGS__)
-#define netdev_dbg(net, ...) pr_debug(__VA_ARGS__)
+#define netdev_err(net, ...) ((void)(net), ll_log(__VA_ARGS__))
+#define netdev_warn(net, ...) ((void)(net), ll_log(__VA_ARGS__))
+#define netdev_notice(net, ...) ((void)(net), ll_log(__VA_ARGS__))
+#define netdev_info(net, ...) ((void)(net), ll_log(__VA_ARGS__))
+#define netdev_dbg(net, ...) do { (void)(net); pr_debug(__VA_ARGS__); } while (0)
 #define netdev_warn_once(net, ...) do { static bool said_; if (!said_) { said_ = true; ll_log(__VA_ARGS__); } } while (0)
 /* At most ten lines in a second. */
 bool net_ratelimit(void);
 #define net_warn_ratelimited(...) do { if (net_ratelimit()) ll_log(__VA_ARGS__); } while (0)
 
 #define netif_running(net) ((net)->running)
+#define netif_device_present(net) ((net)->present)
 void netif_device_attach(struct net_device *dev);
 void netif_device_detach(struct net_device *dev);
 void netif_carrier_on(struct net_device *dev);
@@ -175,6 +218,10 @@ void eth_hw_addr_random(struct net_device *dev);
 int eth_prepare_mac_addr_change(struct net_device *dev, void *address);
 void eth_commit_mac_addr_change(struct net_device *dev, void *address);
 int eth_validate_addr(struct net_device *dev);
+static inline bool is_multicast_ether_addr(const u8 *address)
+{
+	return address[0] & 1;
+}
 static inline bool is_valid_ether_addr(const u8 *address)
 {
 	return !(address[0] & 1) && (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]);
@@ -185,6 +232,8 @@ static inline bool is_valid_ether_addr(const u8 *address)
 #define netdev_uc_count(net) ((net)->unicast.count)
 #define netdev_mc_count(net) ((net)->multicast.count)
 #define ll_for_each_address(item, list) for ((item) = (list).entry; (item) < (list).entry + (list).count; ++(item))
+#define netdev_uc_empty(net) (netdev_uc_count(net) == 0)
+#define netdev_mc_empty(net) (netdev_mc_count(net) == 0)
 #define netdev_for_each_uc_addr(item, net) ll_for_each_address(item, (net)->unicast)
 #define netdev_for_each_mc_addr(item, net) ll_for_each_address(item, (net)->multicast)
 
@@ -204,6 +253,16 @@ void netif_tx_wake_queue(struct netdev_queue *queue);
 #define netif_wake_subqueue(net, index) netif_tx_wake_queue(netdev_get_tx_queue(net, index))
 void netif_tx_stop_all_queues(struct net_device *dev);
 void netif_tx_wake_all_queues(struct net_device *dev);
+/* The same for a device with one queue. */
+#define netif_start_queue(net) netif_start_subqueue(net, 0)
+#define netif_stop_queue(net) netif_stop_subqueue(net, 0)
+#define netif_wake_queue(net) netif_wake_subqueue(net, 0)
+#define netif_queue_stopped(net) netif_tx_queue_stopped(netdev_get_tx_queue(net, 0))
+#define netdev_sent_queue(net, bytes) ((void)__netdev_tx_sent_queue(netdev_get_tx_queue(net, 0), bytes, false))
+#define netdev_completed_queue(net, packets, bytes) \
+	netdev_tx_completed_queue(netdev_get_tx_queue(net, 0), packets, bytes)
+#define netdev_reset_queue(net) netdev_tx_reset_queue(netdev_get_tx_queue(net, 0))
+#define dev_trans_start(net) (netdev_get_tx_queue(net, 0)->trans_start)
 #define __netif_tx_lock(queue, cpu) ((void)(cpu), ll_lock(&(queue)->locked))
 #define __netif_tx_unlock(queue) ll_unlock(&(queue)->locked)
 static inline bool __netif_tx_trylock(struct netdev_queue *queue)
@@ -245,13 +304,22 @@ struct rx_queue_attribute {
 #define __ATTR_RO(name) { .attr = { #name, 0444 }, .show = name##_show }
 
 /* NAPI: a device's soft interrupt that polls up to its weight and is then run again. */
-void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight);
-#define netif_napi_add_config(net, napi, poll, index) ((void)(index), ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT))
-#define netif_napi_add_tx_weight(net, napi, poll, weight) ll_napi_add(net, napi, poll, weight)
+void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight,
+		 bool sends);
+#define netif_napi_add_config(net, napi, poll, index) ((void)(index), ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT, false))
+#define netif_napi_add(net, napi, poll) ll_napi_add(net, napi, poll, NAPI_POLL_WEIGHT, false)
+#define netif_napi_del(napi) __netif_napi_del(napi)
+#define netif_napi_set_irq(napi, irq) ((void)(napi), (void)(irq))
+#define netif_napi_add_tx_weight(net, napi, poll, weight) ll_napi_add(net, napi, poll, weight, true)
 void __netif_napi_del(struct napi_struct *napi);
 void napi_enable(struct napi_struct *napi);
 void napi_disable(struct napi_struct *napi);
 bool napi_schedule_prep(struct napi_struct *napi);
+#define napi_schedule(napi) ((void)(napi_schedule_prep(napi) && (__napi_schedule(napi), true)))
+#define napi_schedule_irqoff(napi) napi_schedule(napi)
+#define __napi_schedule_irqoff(napi) __napi_schedule(napi)
+/* Waits, in process context, until a scheduled poll is over. */
+void napi_synchronize(const struct napi_struct *napi);
 void __napi_schedule(struct napi_struct *napi);
 bool napi_complete_done(struct napi_struct *napi, int work);
 bool napi_if_scheduled_mark_missed(struct napi_struct *napi);
@@ -270,9 +338,33 @@ struct failover *net_failover_create(struct net_device *dev);
 void net_failover_destroy(struct failover *failover);
 
 struct netlink_ext_ack {
-	const char *text;
+	const char *_msg;
 };
-#define NL_SET_ERR_MSG_MOD(ack, message) do { if (ack) (ack)->text = (message); } while (0)
+#define NL_SET_ERR_MSG(ack, message) do { if (ack) (ack)->_msg = (message); } while (0)
+#define NL_SET_ERR_MSG_MOD(ack, message) NL_SET_ERR_MSG(ack, message)
+
+/* Which messages a driver prints. */
+enum {
+	NETIF_MSG_DRV = BIT(0),
+	NETIF_MSG_PROBE = BIT(1),
+	NETIF_MSG_LINK = BIT(2),
+	NETIF_MSG_TX_DONE = BIT(10),
+	NETIF_MSG_RX_STATUS = BIT(11),
+	NETIF_MSG_PKTDATA = BIT(12),
+	NETIF_MSG_HW = BIT(13),
+};
+#define netif_msg_tx_done(adapter) ((adapter)->msg_enable & NETIF_MSG_TX_DONE)
+#define netif_msg_rx_status(adapter) ((adapter)->msg_enable & NETIF_MSG_RX_STATUS)
+#define netif_msg_pktdata(adapter) ((adapter)->msg_enable & NETIF_MSG_PKTDATA)
+#define netif_msg_hw(adapter) ((adapter)->msg_enable & NETIF_MSG_HW)
+#define netif_msg_init(level, standard) ((level) < 0 ? (standard) : (int)((1u << (level)) - 1))
+enum {
+	DUMP_PREFIX_NONE,
+	DUMP_PREFIX_ADDRESS,
+	DUMP_PREFIX_OFFSET,
+};
+#define print_hex_dump(...) ll_refuse("print_hex_dump")
+u32 ether_crc_le(int length, const u8 *data);
 
 /* A function of an interface that the domain does not offer. It ends the domain. */
 void ll_refuse(const char *name) __noreturn;

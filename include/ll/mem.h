@@ -31,6 +31,11 @@ static inline void *kcalloc(size_t count, size_t size, gfp_t flags)
 {
 	return ll_alloc(ll_struct_bytes(0, size, count), flags | __GFP_ZERO);
 }
+#define kmalloc_array(count, size, flags) kmalloc(ll_struct_bytes(0, size, count), flags)
+#define vmalloc(size) kmalloc(size, GFP_KERNEL)
+#define vzalloc(size) kzalloc(size, GFP_KERNEL)
+#define vfree(memory) kfree(memory)
+char *kstrdup(const char *text, gfp_t flags);
 void *kmemdup(const void *from, size_t size, gfp_t flags);
 #define kvcalloc(count, size, flags) kcalloc(count, size, flags)
 #define kvzalloc(size, flags) kzalloc(size, flags)
@@ -56,6 +61,10 @@ struct page {
 	struct free_block *free;
 	struct page *next;
 };
+#define page_count(page) atomic_read(&(page)->head->count.refs)
+#define page_ref_count(page) page_count(page)
+#define page_to_nid(page) ((void)(page), 0)
+#define numa_mem_id() 0
 
 struct page *ll_alloc_pages(gfp_t flags, unsigned int order);
 #define alloc_pages(flags, order) ll_alloc_pages(flags, order)

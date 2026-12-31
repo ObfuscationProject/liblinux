@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * One granted range: its page table first, then the pages. Blocks up to half a page come
- * from pages of one size, aligned to that size. Larger ones take whole pages.
+ * One granted range, whose first pages hold the page table. Blocks up to half a page come
+ * from pages of one size, aligned to that size. Larger ones take whole pages, aligned to their
+ * size from the start of the range: a block of 64 KiB or less never crosses a run of device memory.
  */
 #include "runtime.h"
 
@@ -37,10 +38,12 @@ void ll_heap_init(void *base, size_t size)
 
 	BUG_ON(total <= head);
 	table = (struct page *)start;
-	pages_base = (char *)start + head * PAGE_SIZE;
-	page_count = (unsigned int)(total - head);
+	pages_base = (char *)start;
+	page_count = (unsigned int)total;
 	pages_used = 0;
 	memset(table, 0, page_count * sizeof(struct page));
+	for (size_t i = 0; i < head; ++i)
+		table[i].head = &table[i];
 	memset(partial, 0, sizeof(partial));
 }
 
@@ -209,6 +212,11 @@ void *kmemdup(const void *from, size_t size, gfp_t flags)
 	if (copy)
 		memcpy(copy, from, size);
 	return copy;
+}
+
+char *kstrdup(const char *text, gfp_t flags)
+{
+	return text ? kmemdup(text, strlen(text) + 1, flags) : NULL;
 }
 
 /* A shared page serves several buffers. Its owner starts over once all of them are gone. */

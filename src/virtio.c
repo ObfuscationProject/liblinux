@@ -6,6 +6,8 @@
  * a page when the driver adds it.
  */
 #include "runtime.h"
+#include <ll/virtio.h>
+#include <linux/virtio_net.h>
 
 #define RX 0
 #define TX 1
@@ -42,7 +44,6 @@ struct queue {
 };
 
 static struct queue queues[2];
-static ll_net *net;
 static u64 config;
 static struct virtio_device device;
 static struct virtio_driver *driver;
@@ -74,11 +75,24 @@ static const struct virtio_config_ops config_ops = {
 	.del_vqs = delete_queues,
 };
 
-/* The device is live from here on. It has nothing to send until the driver opens. */
-void ll_virtio_init(ll_exchange *wire, ll_net *shared)
+void *ll_bus_heap(const ll_header *header, size_t *size)
 {
-	(void)wire;
-	net = shared;
+	(void)header;
+	*size = LL_HEAP_PAGES * LL_PAGE;
+	return (void *)LL_HEAP_BASE;
+}
+
+bool ll_bus_compatible(const ll_header *header, u32 target)
+{
+	return ll_net_compatible(header, target);
+}
+
+static void refill(void);
+
+/* The device is live from here on. It has nothing to send until the driver opens. */
+void ll_bus_init(void *heap, size_t size)
+{
+	(void)heap, (void)size;
 	memset(queues, 0, sizeof(queues));
 	ll_call(LL_HELLO, ll_device, 0, 0, NULL);
 	if ((ll_call(LL_NET_FEATURES_READ, ll_device, 0, 0, NULL) & LL_NET_FEATURES) != LL_NET_FEATURES)
@@ -97,9 +111,10 @@ void ll_virtio_init(ll_exchange *wire, ll_net *shared)
 		.features = LL_NET_FEATURES,
 		.config_enabled = true,
 	};
+	refill();
 }
 
-void ll_virtio_config(void)
+static void look_at_config(void)
 {
 	const u64 now = ll_call(LL_NET_CONFIG, ll_device, 0, 0, NULL);
 
@@ -164,12 +179,6 @@ int register_virtio_driver(struct virtio_driver *next)
 		driver = NULL;
 	}
 	return result;
-}
-
-void ll_virtio_remove(void)
-{
-	if (driver)
-		unregister_virtio_driver(driver);
 }
 
 void unregister_virtio_driver(struct virtio_driver *old)
@@ -291,7 +300,7 @@ static int add_transmit(struct queue *queue, struct scatterlist *list, unsigned 
 	}
 	if (length < HEADER + ETH_HLEN || memcmp(out, (const u8[HEADER]){ 0 }, HEADER))
 		return -EINVAL;
-	net->queue[TX].descriptors[page] = (ll_descriptor){ queue->address + page * LL_PAGE, length, 0, 0 };
+	ll_shared->queue[TX].descriptors[page] = (ll_descriptor){ queue->address + page * LL_PAGE, length, 0, 0 };
 	queue->cookie[page] = cookie;
 	queue->parts[page] = count;
 	queue->unsent |= 1u << page;
@@ -327,7 +336,7 @@ int virtqueue_add_inbuf_premapped(struct virtqueue *vq, struct scatterlist *list
 static void post(unsigned int index, u32 pages)
 {
 	struct queue *queue = &queues[index];
-	ll_net_queue *ring = &net->queue[index];
+	ll_net_queue *ring = &ll_shared->queue[index];
 	u16 available = ring->available;
 
 	if (!pages)
@@ -344,18 +353,53 @@ static void post(unsigned int index, u32 pages)
 	ll_call(LL_NOTIFY, queue->lease, index, 0, NULL);
 }
 
-void ll_virtio_refill(void)
+/* Posts every free receive page, as the supervisor requires before a wait. */
+static void refill(void)
 {
 	post(RX, ~queues[RX].posted & (BIT(LL_NET_COUNT) - 1));
 }
 
-unsigned int ll_virtio_sending(void)
+u64 ll_bus_sending(void)
 {
-	unsigned int count = 0;
+	u64 count = 0;
 
 	for (unsigned int i = 0; i < LL_NET_COUNT; ++i)
 		count += queues[TX].cookie[i] != NULL;
 	return count;
+}
+
+/* The supervisor waits for one completion per frame, so every frame needs its page. */
+bool ll_bus_drops(void)
+{
+	return false;
+}
+
+bool ll_bus_sent(u64 before)
+{
+	return ll_bus_sending() == before + 1;
+}
+
+/* It sees completions itself. */
+u64 ll_bus_completed(void)
+{
+	return 0;
+}
+
+/* Look again soon while a frame is out, in case its completion raises no interrupt. */
+u32 ll_bus_next(u32 limit)
+{
+	return ll_bus_sending() ? 1 : limit;
+}
+
+u64 ll_bus_link(void)
+{
+	/* Read just now. The driver hears of a change in the next slice. */
+	return ll_call(LL_NET_CONFIG, ll_device, 0, 0, NULL);
+}
+
+void ll_bus_interrupt(const ll_message *event)
+{
+	ll_call(LL_IRQ_ACK, ll_device, 0, event->sequence, NULL);
 }
 
 static void receive(struct queue *queue, const ll_net_buffer *buffer, u32 length)
@@ -366,7 +410,7 @@ static void receive(struct queue *queue, const ll_net_buffer *buffer, u32 length
 	if (length < HEADER + ETH_HLEN || length > sizeof(*buffer))
 		ll_panic("the device returned a wrong length");
 	if (!queue->slots || queue->broken || queue->filled == queue->added) {
-		++net->link.stats.rx_dropped;
+		++ll_shared->link.stats.rx_dropped;
 		return;
 	}
 	slot = &queue->slots[queue->filled % queue->size];
@@ -377,27 +421,26 @@ static void receive(struct queue *queue, const ll_net_buffer *buffer, u32 length
 		done += part;
 	}
 	if (done != length) {
-		++net->link.stats.rx_dropped;
+		++ll_shared->link.stats.rx_dropped;
 		return;
 	}
 	slot->length = length;
 	++queue->filled;
 }
 
-bool ll_virtio_service(void)
+void ll_bus_slice(void)
 {
-	bool any = false;
-
+	look_at_config();
 	for (u32 i = 0; i < 2; ++i) {
 		struct queue *queue = &queues[i];
-		ll_net_queue *ring = &net->queue[i];
+		ll_net_queue *ring = &ll_shared->queue[i];
 		u16 used;
 
 		ll_call(LL_NET_POLL, queue->lease, i, 0, NULL);
 		used = __atomic_load_n(&ring->consumed, __ATOMIC_ACQUIRE);
 		if ((u16)(used - queue->next) > LL_NET_COUNT)
 			ll_panic("too many completions");
-		for (; queue->next != used; any = true) {
+		while (queue->next != used) {
 			const ll_used item = ring->used[queue->next++ % LL_NET_COUNT];
 
 			if (item.id >= LL_NET_COUNT || !(queue->posted & (1u << item.id)))
@@ -409,8 +452,8 @@ bool ll_virtio_service(void)
 			}
 			if (item.length)
 				ll_panic("the device wrote to a transmit buffer");
-			++net->link.stats.tx_packets;
-			net->link.stats.tx_bytes += ring->descriptors[item.id].length - HEADER;
+			++ll_shared->link.stats.tx_packets;
+			ll_shared->link.stats.tx_bytes += ring->descriptors[item.id].length - HEADER;
 			if (!queue->slots)
 				continue;
 			queue->slots[queue->filled++ % queue->size] =
@@ -419,11 +462,10 @@ bool ll_virtio_service(void)
 			queue->parts[item.id] = 0;
 		}
 		if (i == RX)
-			ll_virtio_refill();
+			refill();
 		if (queue->slots && queue->filled != queue->taken && queue->callbacks && !queue->broken && queue->vq.callback)
 			queue->vq.callback(&queue->vq);
 	}
-	return any;
 }
 
 void *virtqueue_get_buf_ctx(struct virtqueue *vq, unsigned int *length, void **context)
@@ -522,4 +564,35 @@ void virtqueue_unmap_single_attrs(const struct virtqueue *vq, dma_addr_t address
 				  enum dma_data_direction direction, unsigned long attributes)
 {
 	(void)vq, (void)address, (void)size, (void)direction, (void)attributes;
+}
+
+/* The domain negotiates no offloads, so every header must describe a complete plain frame. */
+int virtio_net_hdr_tnl_from_skb(const struct sk_buff *skb, struct virtio_net_hdr_v1_hash_tunnel *header,
+				bool tunnel, bool little_endian, int vlan_bytes, bool data_valid, bool header_length)
+{
+	(void)little_endian, (void)vlan_bytes, (void)data_valid, (void)header_length;
+	if (tunnel || skb->ip_summed == CHECKSUM_PARTIAL || skb_is_gso(skb))
+		return -EINVAL;
+	memset(&header->hash_hdr.hdr, 0, sizeof(header->hash_hdr.hdr));
+	return 0;
+}
+
+int virtio_net_hdr_tnl_to_skb(struct sk_buff *skb, const struct virtio_net_hdr_v1_hash_tunnel *header,
+			      bool ethernet, bool tunnel, bool tunnel_csum, bool little_endian)
+{
+	const struct virtio_net_hdr_v1 *plain = &header->hash_hdr.hdr;
+
+	(void)skb, (void)ethernet, (void)tunnel_csum, (void)little_endian;
+	return tunnel || plain->gso_type != VIRTIO_NET_HDR_GSO_NONE || plain->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM
+		? -EINVAL : 0;
+}
+
+int virtio_net_handle_csum_offload(struct sk_buff *skb, const struct virtio_net_hdr *header, bool tunnel_csum)
+{
+	(void)tunnel_csum;
+	if (header->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
+		return -EINVAL;
+	if (header->flags & VIRTIO_NET_HDR_F_DATA_VALID)
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+	return 0;
 }

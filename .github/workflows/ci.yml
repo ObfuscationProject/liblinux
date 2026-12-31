@@ -69,6 +69,6 @@ jobs:
           python3 scripts/build.py image --arch ${{ matrix.arch }} --prefix "$RUNNER_TEMP/tc/bin/${{ matrix.arch }}-elf-"
       - uses: actions/upload-artifact@v4
         with:
-          name: virtio_net-${{ matrix.arch }}
-          path: build/${{ matrix.arch }}/virtio_net.okdrv
+          name: drivers-${{ matrix.arch }}
+          path: build/${{ matrix.arch }}/*.okdrv
           if-no-files-found: error

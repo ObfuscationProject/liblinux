@@ -35,6 +35,13 @@ typedef unsigned int gfp_t;
 typedef u64 netdev_features_t;
 typedef s64 ktime_t;
 typedef unsigned short umode_t;
+typedef unsigned int uint;
+typedef unsigned short ushort;
+typedef unsigned char u_char;
+typedef u8 uint8_t;
+typedef u16 uint16_t;
+typedef u32 uint32_t;
+typedef u64 uint64_t;
 
 #define true 1
 #define false 0
@@ -53,6 +60,9 @@ typedef unsigned short umode_t;
 #define __packed __attribute__((packed))
 #define __aligned(n) __attribute__((aligned(n)))
 #define __maybe_unused __attribute__((unused))
+#define __always_unused __attribute__((unused))
+#define noinline __attribute__((noinline))
+#define __read_mostly
 #define __always_inline inline __attribute__((always_inline))
 #define __printf(text, first) __attribute__((format(__printf__, text, first)))
 #define __noreturn __attribute__((noreturn))
@@ -86,6 +96,8 @@ typedef unsigned short umode_t;
 #define max_t(type, a, b) max((type)(a), (type)(b))
 #define clamp_t(type, value, low, high) min_t(type, max_t(type, value, low), high)
 #define clamp(value, low, high) min(max(value, low), high)
+#define roundup(x, a) (DIV_ROUND_UP(x, a) * (a))
+#define rounddown(x, a) ((x) / (a) * (a))
 #define swap(a, b) do { __auto_type swap_ = (a); (a) = (b); (b) = swap_; } while (0)
 
 /* A structure that ends in a flexible array, followed by room for that array. */
@@ -106,23 +118,28 @@ static inline size_t ll_struct_bytes(size_t head, size_t element, size_t count)
 #define struct_size_t(type, member, count) struct_size((type *)NULL, member, count)
 
 /* Linux errno values of the generic table. */
+#define EPERM 1
 #define ENOENT 2
+#define EINTR 4
 #define EIO 5
 #define ENXIO 6
 #define E2BIG 7
 #define EAGAIN 11
 #define ENOMEM 12
+#define EACCES 13
 #define EFAULT 14
 #define EBUSY 16
 #define EEXIST 17
 #define ENODEV 19
 #define EINVAL 22
+#define EFBIG 27
 #define ENOSPC 28
 #define ERANGE 34
 #define ENODATA 61
 #define EPROTO 71
 #define EOVERFLOW 75
 #define EOPNOTSUPP 95
+#define EADDRNOTAVAIL 99
 #define ENETDOWN 100
 #define ETIMEDOUT 110
 
@@ -159,6 +176,29 @@ static inline bool IS_ERR_OR_NULL(const void *pointer)
 #define ntohs(x) ((u16)__builtin_bswap16(x))
 #define htonl(x) ((__be32)__builtin_bswap32(x))
 #define ntohl(x) ((u32)__builtin_bswap32(x))
+#define cpu_to_be16(x) htons(x)
+#define cpu_to_be32(x) htonl(x)
+#define be16_to_cpu(x) ntohs(x)
+#define be32_to_cpu(x) ntohl(x)
+#define cpu_to_le16s(pointer) ((void)(pointer))
+#define le16_to_cpus(pointer) ((void)(pointer))
+#define cpu_to_be16s(pointer) ((void)(*(pointer) = htons(*(pointer))))
+#define upper_32_bits(x) ((u32)((u64)(x) >> 32))
+#define lower_32_bits(x) ((u32)(x))
+
+/* A field of a register, described by its mask. */
+#define FIELD_GET(mask, value) ((__typeof__(mask))(((value) & (mask)) / ((mask) & -(mask))))
+#define FIELD_PREP(mask, value) (((__typeof__(mask))(value) * ((mask) & -(mask))) & (mask))
+/* Divides in place and gives the remainder. */
+#define do_div(value, divisor) ({ const u32 rest_ = (u32)((value) % (divisor)); (value) /= (divisor); rest_; })
+#define check_add_overflow(a, b, sum) __builtin_add_overflow(a, b, sum)
+
+/* 1 for an option that is defined as 1, else 0. */
+#define LL_ARGUMENT_1 0,
+#define LL_SECOND(ignored, value, ...) value
+#define LL_ENABLED_3(comma) LL_SECOND(comma 1, 0)
+#define LL_ENABLED_2(value) LL_ENABLED_3(LL_ARGUMENT_##value)
+#define IS_ENABLED(option) LL_ENABLED_2(option)
 
 void *memcpy(void *to, const void *from, size_t size);
 void *memmove(void *to, const void *from, size_t size);
@@ -178,6 +218,7 @@ void ll_log(const char *format, ...) __printf(1, 2);
 void ll_panic(const char *reason) __noreturn;
 
 #define BUG_ON(condition) do { if (unlikely(condition)) ll_panic("BUG_ON: " #condition); } while (0)
+#define BUG() ll_panic("BUG")
 #define WARN_ON(condition) \
 	({ bool warn_ = !!(condition); if (unlikely(warn_)) ll_log("warning: %s", #condition); warn_; })
 #define WARN_ON_ONCE(condition) \
@@ -187,9 +228,14 @@ void ll_panic(const char *reason) __noreturn;
 #ifndef KBUILD_MODNAME
 #define KBUILD_MODNAME "driver"
 #endif
-#define pr_err(...) ll_log(__VA_ARGS__)
-#define pr_warn(...) ll_log(__VA_ARGS__)
-#define pr_info(...) ll_log(__VA_ARGS__)
+#ifndef pr_fmt
+#define pr_fmt(format) format
+#endif
+#define KERN_INFO ""
+#define pr_err(format, ...) ll_log(pr_fmt(format) __VA_OPT__(,) __VA_ARGS__)
+#define pr_warn(format, ...) ll_log(pr_fmt(format) __VA_OPT__(,) __VA_ARGS__)
+#define pr_notice(format, ...) ll_log(pr_fmt(format) __VA_OPT__(,) __VA_ARGS__)
+#define pr_info(format, ...) ll_log(pr_fmt(format) __VA_OPT__(,) __VA_ARGS__)
 /* Checked by the compiler, never printed. */
 #define pr_debug(...) do { if (0) ll_log(__VA_ARGS__); } while (0)
 

@@ -8,14 +8,16 @@ struct mutex ll_rtnl;
 static struct list_head works = LIST_HEAD_INIT(works);
 static struct list_head timers = LIST_HEAD_INIT(timers);
 static struct list_head polls = LIST_HEAD_INIT(polls);
-static unsigned int bh_off;
+static struct list_head soft = LIST_HEAD_INIT(soft);
+static unsigned int bh_off, spinning;
 
 void ll_exec_init(void)
 {
 	INIT_LIST_HEAD(&works);
 	INIT_LIST_HEAD(&timers);
 	INIT_LIST_HEAD(&polls);
-	bh_off = 0;
+	INIT_LIST_HEAD(&soft);
+	bh_off = spinning = 0;
 }
 
 void ll_lock(bool *taken)
@@ -28,6 +30,23 @@ void ll_unlock(bool *taken)
 {
 	BUG_ON(!*taken);
 	*taken = false;
+}
+
+void ll_spin_lock(bool *taken)
+{
+	ll_lock(taken);
+	++spinning;
+}
+
+void ll_spin_unlock(bool *taken)
+{
+	ll_unlock(taken);
+	--spinning;
+}
+
+void ll_exec_may_sleep(void)
+{
+	BUG_ON(bh_off || spinning);
 }
 
 void local_bh_disable(void)
@@ -134,23 +153,72 @@ bool cancel_delayed_work_sync(struct delayed_work *work)
 	return cancel_work_sync(&work->work) || was;
 }
 
+void ll_timer_setup(struct timer_list *timer, void (*function)(struct timer_list *timer))
+{
+	*timer = (struct timer_list){ .function = function };
+	INIT_LIST_HEAD(&timer->entry);
+}
+
+int mod_timer(struct timer_list *timer, unsigned long expires)
+{
+	const bool was = timer_pending(timer);
+
+	timer->expires = expires;
+	if (!was)
+		list_add_tail(&timer->entry, &soft);
+	return was;
+}
+
+int timer_delete_sync(struct timer_list *timer)
+{
+	const bool was = timer_pending(timer);
+
+	list_del_init(&timer->entry);
+	return was;
+}
+
+/* One due timer. Its function may arm or delete any other one, so the walk starts again. */
+static bool run_timer(void)
+{
+	for (struct list_head *at = soft.next; at != &soft; at = at->next) {
+		struct timer_list *timer = list_entry(at, struct timer_list, entry);
+
+		if ((long)(jiffies - timer->expires) < 0)
+			continue;
+		list_del_init(at);
+		local_bh_disable();
+		timer->function(timer);
+		local_bh_enable();
+		return true;
+	}
+	return false;
+}
+
+static u32 until(unsigned long expires, u32 limit)
+{
+	const long left = (long)(expires - jiffies);
+
+	return left < 1 ? 1 : min_t(u32, limit, left);
+}
+
 u32 ll_exec_next(u32 limit)
 {
 	if (!list_empty(&polls) || !list_empty(&works))
 		return 1;
-	for (struct list_head *at = timers.next; at != &timers; at = at->next) {
-		const long left = (long)(list_entry(at, struct delayed_work, timer)->expires - jiffies);
-
-		limit = left < 1 ? 1 : min_t(u32, limit, left);
-	}
+	for (struct list_head *at = timers.next; at != &timers; at = at->next)
+		limit = until(list_entry(at, struct delayed_work, timer)->expires, limit);
+	for (struct list_head *at = soft.next; at != &soft; at = at->next)
+		limit = until(list_entry(at, struct timer_list, entry)->expires, limit);
 	return limit;
 }
 
-void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight)
+void ll_napi_add(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight,
+		 bool sends)
 {
 	static unsigned int last_id;
 
-	*napi = (struct napi_struct){ .dev = dev, .poll = poll, .weight = weight, .napi_id = ++last_id, .added = true };
+	*napi = (struct napi_struct){ .dev = dev, .poll = poll, .weight = weight, .napi_id = ++last_id, .added = true,
+				       .sends = sends };
 	INIT_LIST_HEAD(&napi->entry);
 }
 
@@ -216,18 +284,55 @@ bool napi_if_scheduled_mark_missed(struct napi_struct *napi)
 	return napi->scheduled;
 }
 
-static void run_poll(struct napi_struct *napi)
+static void run_poll(struct napi_struct *napi, int budget)
 {
 	int work;
 
 	list_del_init(&napi->entry);
 	local_bh_disable();
-	work = napi->poll(napi, napi->weight);
+	work = napi->poll(napi, budget);
 	local_bh_enable();
-	BUG_ON(work > napi->weight);
+	BUG_ON(work > budget);
 	/* A full budget asks for another turn. The poll itself completed otherwise. */
-	if (work == napi->weight && napi->scheduled && list_empty(&napi->entry))
+	if (work == budget && napi->scheduled && list_empty(&napi->entry))
 		list_add_tail(&napi->entry, &polls);
+}
+
+void napi_synchronize(const struct napi_struct *napi)
+{
+	ll_exec_may_sleep();
+	while (napi->scheduled) {
+		/* Another part of the driver owns the poll and would never let go. */
+		BUG_ON(list_empty(&napi->entry));
+		run_poll((struct napi_struct *)napi, napi->weight);
+	}
+}
+
+/* The next poll. False when none is left but those whose frames the native side has no room for. */
+static bool run_next_poll(void)
+{
+	for (struct list_head *at = polls.next; at != &polls; at = at->next) {
+		struct napi_struct *napi = list_entry(at, struct napi_struct, entry);
+		/* One that only collects sent frames needs no room. */
+		const int budget = napi->sends ? napi->weight : ll_net_budget(napi->weight);
+
+		if (budget) {
+			run_poll(napi, budget);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool ll_exec_soft(void)
+{
+	unsigned int turns = 64;
+
+	while (turns && run_timer())
+		--turns;
+	while (turns && run_next_poll())
+		--turns;
+	return turns != 0;
 }
 
 bool ll_exec_run(void)
@@ -244,14 +349,16 @@ bool ll_exec_run(void)
 		work->armed = false;
 		schedule_work(&work->work);
 	}
-	BUG_ON(bh_off);
-	while (turns && (!list_empty(&polls) || !list_empty(&works))) {
+	BUG_ON(bh_off || spinning);
+	while (turns && run_timer())
 		--turns;
-		if (!list_empty(&polls))
-			run_poll(list_first_entry(&polls, struct napi_struct, entry));
-		else
+	for (; turns; --turns) {
+		if (!run_next_poll()) {
+			if (list_empty(&works))
+				break;
 			run_work(list_first_entry(&works, struct work_struct, entry));
-		BUG_ON(bh_off || ll_rtnl.taken);
+		}
+		BUG_ON(bh_off || spinning || ll_rtnl.taken);
 	}
 	return turns != 0;
 }
