@@ -4,6 +4,11 @@
 #include <ll/model.h>
 
 #ifndef LL_HOST
+char *strcpy(char *to, const char *from)
+{
+	return memcpy(to, from, strlen(from) + 1);
+}
+
 char *strchr(const char *text, int byte)
 {
 	for (; *text != (char)byte; ++text)

@@ -3,6 +3,7 @@
 #ifndef LL_PTP_H
 #define LL_PTP_H
 
+#include "ip.h"
 #include "net.h"
 #include "time.h"
 
@@ -38,8 +39,30 @@ enum hwtstamp_rx_filters {
 };
 #define PTP_EV_PORT 319
 
-struct ptp_pin_desc;
-struct ptp_clock_request;
+#define PTP_ENABLE_FEATURE BIT(0)
+#define PTP_RISING_EDGE BIT(1)
+#define PTP_FALLING_EDGE BIT(2)
+#define PTP_STRICT_FLAGS BIT(3)
+#define PTP_EXTTS_EDGES (PTP_RISING_EDGE | PTP_FALLING_EDGE)
+enum ptp_pin_function { PTP_PF_NONE, PTP_PF_EXTTS, PTP_PF_PEROUT, PTP_PF_PHYSYNC };
+struct ptp_pin_desc {
+	char name[64];
+	unsigned int index;
+	enum ptp_pin_function func;
+};
+struct ptp_clock_request {
+	enum { PTP_CLK_REQ_EXTTS, PTP_CLK_REQ_PEROUT, PTP_CLK_REQ_PPS } type;
+	struct { u32 flags, index; } extts;
+	struct {
+		u32 flags, index;
+		struct { s64 sec; u32 nsec; } start, period;
+	} perout;
+};
+struct ptp_clock_event {
+	enum { PTP_CLOCK_EXTTS, PTP_CLOCK_PPS } type;
+	int index;
+	u64 timestamp;
+};
 struct ptp_system_timestamp;
 struct system_device_crosststamp;
 struct ptp_clock;
@@ -48,6 +71,8 @@ struct ptp_clock_info {
 	char name[32];
 	s32 max_adj;
 	int n_alarm, n_ext_ts, n_per_out, n_pins, pps;
+	u32 supported_extts_flags;
+	int (*verify)(struct ptp_clock_info *, unsigned int, enum ptp_pin_function, unsigned int);
 	struct ptp_pin_desc *pin_config;
 	int (*adjfine)(struct ptp_clock_info *info, long parts);
 	int (*adjtime)(struct ptp_clock_info *info, s64 change);
@@ -65,6 +90,9 @@ static inline struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info, 
 #define ptp_clock_index(clock) ((void)(clock), -1)
 #define ptp_read_system_prets(around) ((void)(around))
 #define ptp_read_system_postts(around) ((void)(around))
+void ptp_clock_event(struct ptp_clock *clock, struct ptp_clock_event *event);
+int ptp_find_pin(struct ptp_clock *clock, enum ptp_pin_function func, unsigned int channel);
+bool diff_by_scaled_ppm(u64 base, long parts, u64 *difference);
 u64 adjust_by_scaled_ppm(u64 base, long parts);
 
 #endif

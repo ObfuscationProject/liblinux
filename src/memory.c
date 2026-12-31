@@ -108,12 +108,29 @@ void get_page(struct page *page)
 	refcount_inc(&page->head->count);
 }
 
-void put_page(struct page *page)
+/* A receive ring can reserve a batch of references and hand them out one by one. */
+void page_ref_add(struct page *page, int count)
 {
 	page = page->head;
-	BUG_ON(!page || page->order & SLAB);
-	if (refcount_dec_and_test(&page->count))
+	BUG_ON(!page || page->order & SLAB || count <= 0);
+	BUG_ON(atomic_add_return(count, &page->count.refs) <= count);
+}
+
+void __page_frag_cache_drain(struct page *page, unsigned int count)
+{
+	int left;
+
+	page = page->head;
+	BUG_ON(!page || page->order & SLAB || !count || count > INT_MAX);
+	left = atomic_add_return(-(int)count, &page->count.refs);
+	BUG_ON(left < 0);
+	if (!left)
 		release(page);
+}
+
+void put_page(struct page *page)
+{
+	__page_frag_cache_drain(page, 1);
 }
 
 void __free_pages(struct page *page, unsigned int order)

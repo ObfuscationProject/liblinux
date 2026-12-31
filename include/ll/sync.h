@@ -137,6 +137,9 @@ static inline unsigned long ll_next_bit(const unsigned long *bits, unsigned long
 		++from;
 	return from;
 }
+#define test_and_set_bit_lock test_and_set_bit
+#define for_each_set_bit_from(bit, bits, count) \
+	for ((bit) = ll_next_bit(bits, count, bit); (bit) < (count); (bit) = ll_next_bit(bits, count, (bit) + 1))
 #define for_each_set_bit(bit, bits, count) \
 	for ((bit) = ll_next_bit(bits, count, 0); (bit) < (count); (bit) = ll_next_bit(bits, count, (bit) + 1))
 #define __set_bit(bit, bits) set_bit(bit, bits)
@@ -272,6 +275,7 @@ static inline bool atomic_dec_and_mutex_lock(atomic_t *count, struct mutex *lock
 	({ __typeof__(*(pointer)) seen_ = (old); \
 	   __atomic_compare_exchange_n(pointer, &seen_, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); seen_; })
 #define xchg(pointer, next) __atomic_exchange_n(pointer, next, __ATOMIC_SEQ_CST)
+#define prefetchw(address) __builtin_prefetch(address, 1)
 #define prefetch(address) __builtin_prefetch(address)
 
 /* No reader can be suspended while an update runs, so a grace period is always over. */
@@ -377,6 +381,7 @@ int cpuhp_state_remove_instance_nocalls(enum cpuhp_state state, struct hlist_nod
 #define HZ 100
 extern volatile unsigned long jiffies;
 #define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_is_before_jiffies(t) time_after(jiffies, t)
 #define time_before(a, b) time_after(b, a)
 #define time_after_eq(a, b) (!time_before(a, b))
 #define msecs_to_jiffies(ms) DIV_ROUND_UP((unsigned long)(ms), 1000 / HZ)

@@ -96,6 +96,7 @@ int register_netdev(struct net_device *dev)
 void unregister_netdev(struct net_device *dev)
 {
 	BUG_ON(device != dev);
+	dev->dismantle = true;
 	ll_service_stop();
 	device = NULL;
 	dev->registered = false;
@@ -196,7 +197,10 @@ static void take(void)
 		drop();
 }
 
-/* A driver that keeps its queue stopped for too long is told, and resets its device. */
+/*
+ * The native side can exhaust its credits long before a large hardware ring fills.
+ * Watch outstanding bytes as well as a stopped queue, even if no more interrupts arrive.
+ */
 static void watch(void)
 {
 	struct netdev_queue *queue;
@@ -205,7 +209,8 @@ static void watch(void)
 	    !device->netdev_ops->ndo_tx_timeout)
 		return;
 	queue = netdev_get_tx_queue(device, 0);
-	if (!queue->stopped || !time_after(jiffies, queue->trans_start + (unsigned long)device->watchdog_timeo))
+	if ((!queue->stopped && queue->sent == queue->done) ||
+	    !time_after(jiffies, queue->trans_start + (unsigned long)device->watchdog_timeo))
 		return;
 	queue->trans_start = jiffies;
 	device->netdev_ops->ndo_tx_timeout(device, 0);
@@ -459,6 +464,19 @@ void netdev_rss_key_fill(void *key, size_t size)
 	}
 }
 
+/* The exchange carries one primary address and no secondary unicast addresses. */
+int __dev_uc_sync(struct net_device *dev, ll_addr_op add, ll_addr_op remove)
+{
+	(void)add, (void)remove;
+	return netdev_uc_empty(dev) ? 0 : -EOPNOTSUPP;
+}
+
+void __dev_uc_unsync(struct net_device *dev, ll_addr_op remove)
+{
+	(void)remove;
+	BUG_ON(!netdev_uc_empty(dev));
+}
+
 void eth_hw_addr_set(struct net_device *dev, const u8 *address)
 {
 	memcpy(dev->dev_addr, address, ETH_ALEN);
@@ -509,9 +527,28 @@ int xdp_rxq_info_reg(struct xdp_rxq_info *info, struct net_device *dev, u32 queu
 }
 int xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *info, enum xdp_mem_type type, void *allocator)
 {
-	return info->registered && type == MEM_TYPE_PAGE_SHARED && !allocator ? 0 : -EOPNOTSUPP;
+	if (!info->registered || type != MEM_TYPE_PAGE_SHARED || allocator)
+		return -EOPNOTSUPP;
+	info->shared_pages = true;
+	return 0;
 }
 void xdp_rxq_info_unreg(struct xdp_rxq_info *info)
 {
-	info->registered = false;
+	*info = (struct xdp_rxq_info){ 0 };
+}
+
+/* Drivers also describe ordinary receive buffers this way without a packet program. */
+void xdp_init_buff(struct xdp_buff *xdp, u32 size, struct xdp_rxq_info *queue)
+{
+	BUG_ON(!queue->registered || !queue->shared_pages);
+	*xdp = (struct xdp_buff){ .frame_sz = size, .rxq = queue };
+}
+
+void xdp_prepare_buff(struct xdp_buff *xdp, void *start, int headroom, int length, bool metadata)
+{
+	BUG_ON(headroom < 0 || length < 0 || (unsigned int)headroom + length > xdp->frame_sz);
+	xdp->data_hard_start = start;
+	xdp->data = (u8 *)start + headroom;
+	xdp->data_end = (u8 *)xdp->data + length;
+	xdp->data_meta = (u8 *)xdp->data + !metadata;
 }

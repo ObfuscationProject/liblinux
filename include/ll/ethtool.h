@@ -33,6 +33,8 @@
 #define WAKE_BCAST BIT(3)
 #define WAKE_ARP BIT(4)
 #define WAKE_MAGIC BIT(5)
+#define WAKE_MAGICSECURE BIT(6)
+#define WAKE_FILTER BIT(7)
 
 /* What a port can do, by the number of its bit. */
 enum {
@@ -47,10 +49,16 @@ enum {
 	ETHTOOL_LINK_MODE_FIBRE_BIT = 10,
 	ETHTOOL_LINK_MODE_Pause_BIT = 13,
 	ETHTOOL_LINK_MODE_Asym_Pause_BIT,
+	ETHTOOL_LINK_MODE_2500baseX_Full_BIT = 15,
+	ETHTOOL_LINK_MODE_1000baseKX_Full_BIT = 17,
 	ETHTOOL_LINK_MODE_2500baseT_Full_BIT = 47,
 	LL_LINK_MODES = 128,
 };
 #define LL_OLD_MODE(name) ((u32)BIT(ETHTOOL_LINK_MODE_##name##_BIT))
+#define SUPPORTED_2500baseX_Full LL_OLD_MODE(2500baseX_Full)
+#define SUPPORTED_1000baseKX_Full LL_OLD_MODE(1000baseKX_Full)
+#define ADVERTISED_2500baseX_Full SUPPORTED_2500baseX_Full
+#define ADVERTISED_1000baseKX_Full SUPPORTED_1000baseKX_Full
 #define SUPPORTED_10baseT_Half LL_OLD_MODE(10baseT_Half)
 #define SUPPORTED_10baseT_Full LL_OLD_MODE(10baseT_Full)
 #define SUPPORTED_100baseT_Half LL_OLD_MODE(100baseT_Half)
@@ -99,6 +107,11 @@ enum {
 	SCTP_V6_FLOW,
 	AH_ESP_V4_FLOW,
 	AH_ESP_V6_FLOW,
+	AH_V4_FLOW,
+	AH_V6_FLOW,
+	ESP_V4_FLOW,
+	ESP_V6_FLOW,
+	ETHER_FLOW,
 };
 #define RXH_IP_SRC BIT(0)
 #define RXH_IP_DST BIT(1)
@@ -185,7 +198,41 @@ enum ethtool_phys_id_state {
 	ETHTOOL_ID_OFF,
 };
 
+enum {
+	ETHTOOL_GRXRINGS = 0x2d,
+	ETHTOOL_GRXCLSRLCNT,
+	ETHTOOL_GRXCLSRULE,
+	ETHTOOL_GRXCLSRLALL,
+	ETHTOOL_SRXCLSRLDEL,
+	ETHTOOL_SRXCLSRLINS,
+};
+#define FLOW_EXT BIT(31)
+#define RX_CLS_FLOW_DISC U64_MAX
+struct ethtool_rx_flow_spec {
+	u32 flow_type, location;
+	u64 ring_cookie;
+	struct { struct ethhdr ether_spec; } h_u, m_u;
+	struct { __be16 vlan_tci; } h_ext, m_ext;
+};
+struct ethtool_rxnfc {
+	u32 cmd, rule_cnt, flow_type;
+	u64 data;
+	struct ethtool_rx_flow_spec fs;
+};
+#define ETH_MODULE_SFF_8079 1
+#define ETH_MODULE_SFF_8079_LEN 256
+#define ETH_MODULE_SFF_8472 2
+#define ETH_MODULE_SFF_8472_LEN 512
+struct ethtool_modinfo {
+	u32 type, eeprom_len;
+};
+#define ethtool_puts(text, value) ethtool_sprintf(text, "%s", value)
+
 struct ethtool_ops {
+	int (*get_rxnfc)(struct net_device *, struct ethtool_rxnfc *, u32 *);
+	int (*set_rxnfc)(struct net_device *, struct ethtool_rxnfc *);
+	int (*get_module_info)(struct net_device *, struct ethtool_modinfo *);
+	int (*get_module_eeprom)(struct net_device *, struct ethtool_eeprom *, u8 *);
 	u32 supported_coalesce_params;
 	void (*get_drvinfo)(struct net_device *dev, struct ethtool_drvinfo *info);
 	u32 (*get_link)(struct net_device *dev);

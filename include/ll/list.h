@@ -151,6 +151,34 @@ struct hlist_head {
 #define hlist_entry_safe(pointer, type, member) \
 	({ __auto_type node_ = (pointer); node_ ? container_of(node_, type, member) : NULL; })
 
+static inline void INIT_HLIST_NODE(struct hlist_node *node)
+{
+	*node = (struct hlist_node){ 0 };
+}
+static inline void ll_hlist_insert(struct hlist_node *node, struct hlist_node **link)
+{
+	node->pprev = link;
+	node->next = *link;
+	if (node->next)
+		node->next->pprev = &node->next;
+	*link = node;
+}
+#define hlist_add_head(node, head) ll_hlist_insert(node, &(head)->first)
+#define hlist_add_behind(node, after) ll_hlist_insert(node, &(after)->next)
+static inline void hlist_del(struct hlist_node *node)
+{
+	*node->pprev = node->next;
+	if (node->next)
+		node->next->pprev = node->pprev;
+	INIT_HLIST_NODE(node);
+}
+#define ll_hlist_item(node, at, member) hlist_entry_safe(node, __typeof__(*(at)), member)
+#define hlist_for_each_entry(at, head, member) \
+	for ((at) = ll_hlist_item((head)->first, at, member); at; (at) = ll_hlist_item((at)->member.next, at, member))
+#define hlist_for_each_entry_safe(at, tmp, head, member) \
+	for ((at) = ll_hlist_item((head)->first, at, member); (at) && ((tmp) = (at)->member.next, true); \
+	     (at) = ll_hlist_item(tmp, at, member))
+
 /* A stack whose elements are all taken at once. */
 struct llist_node {
 	struct llist_node *next;

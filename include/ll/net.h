@@ -35,6 +35,15 @@
 #define NETIF_F_LRO BIT_ULL(20)
 #define NETIF_F_GSO BIT_ULL(21)
 #define NETIF_F_GRO BIT_ULL(22)
+#define NETIF_F_GSO_GRE BIT_ULL(23)
+#define NETIF_F_GSO_GRE_CSUM BIT_ULL(24)
+#define NETIF_F_GSO_IPXIP4 BIT_ULL(25)
+#define NETIF_F_GSO_IPXIP6 BIT_ULL(26)
+#define NETIF_F_GSO_PARTIAL BIT_ULL(27)
+#define NETIF_F_HW_TC BIT_ULL(28)
+#define NETIF_F_NTUPLE BIT_ULL(29)
+#define NETIF_F_SCTP_CRC BIT_ULL(30)
+#define NETIF_F_TSO_MANGLEID BIT_ULL(31)
 #define NETIF_F_CSUM_MASK (NETIF_F_HW_CSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM)
 
 #define IFF_UP BIT(0)
@@ -52,6 +61,16 @@ typedef enum {
 	NETDEV_TX_BUSY = 16,
 } netdev_tx_t;
 
+struct ndmsg;
+struct nlattr;
+struct ifla_vf_info {
+	u32 vf, max_tx_rate, min_tx_rate, vlan, qos;
+	u8 mac[32];
+	bool spoofchk, trusted;
+};
+enum tc_setup_type {
+	TC_QUERY_CAPS, TC_SETUP_BLOCK, TC_SETUP_CLSFLOWER, TC_SETUP_QDISC_CBS, TC_SETUP_QDISC_ETF, TC_SETUP_QDISC_TAPRIO,
+};
 struct net_device_ops;
 struct ethtool_ops;
 struct netdev_stat_ops;
@@ -127,6 +146,7 @@ struct net_device {
 	const struct xdp_metadata_ops *xdp_metadata_ops;
 	const struct attribute_group *sysfs_rx_queue_group;
 	netdev_features_t features, hw_features, hw_enc_features, vlan_features;
+	netdev_features_t gso_partial_features, mpls_features;
 	u32 xdp_features;
 	unsigned int flags, priv_flags, mtu, min_mtu, max_mtu;
 	unsigned int num_tx_queues, real_num_tx_queues, num_rx_queues, real_num_rx_queues;
@@ -135,7 +155,7 @@ struct net_device {
 	int irq, watchdog_timeo;
 	unsigned long mem_start, mem_end, state;
 	struct net_device_stats stats;
-	bool registered, running, present, carrier, more;
+	bool registered, dismantle, running, present, carrier, more;
 	struct ll_net_counters counters;
 	struct ll_addr_list unicast, multicast;
 	struct netdev_queue *tx;
@@ -145,6 +165,15 @@ struct net_device {
 };
 
 struct net_device_ops {
+	int (*ndo_fdb_add)(struct ndmsg *, struct nlattr **, struct net_device *, const unsigned char *,
+			   u16, u16, bool *, struct netlink_ext_ack *);
+	int (*ndo_get_vf_config)(struct net_device *, int, struct ifla_vf_info *);
+	int (*ndo_set_vf_mac)(struct net_device *, int, u8 *);
+	int (*ndo_set_vf_rate)(struct net_device *, int, int, int);
+	int (*ndo_set_vf_spoofchk)(struct net_device *, int, bool);
+	int (*ndo_set_vf_trust)(struct net_device *, int, bool);
+	int (*ndo_set_vf_vlan)(struct net_device *, int, u16, u8, __be16);
+	int (*ndo_setup_tc)(struct net_device *, enum tc_setup_type, void *);
 	int (*ndo_open)(struct net_device *dev);
 	int (*ndo_stop)(struct net_device *dev);
 	netdev_tx_t (*ndo_start_xmit)(struct sk_buff *skb, struct net_device *dev);
@@ -214,6 +243,33 @@ int netif_set_real_num_tx_queues(struct net_device *dev, unsigned int queues);
 int netif_set_real_num_rx_queues(struct net_device *dev, unsigned int queues);
 #define netdev_notify_peers(net) ll_refuse("netdev_notify_peers")
 
+int ndo_dflt_fdb_add(struct ndmsg *, struct nlattr **, struct net_device *, const unsigned char *, u16, u16);
+#define eth_platform_get_mac_address(dev, addr) ((void)(dev), (void)(addr), -ENODEV)
+#define eth_zero_addr(addr) ((void)memset(addr, 0, ETH_ALEN))
+#define eth_broadcast_addr(addr) ((void)memset(addr, 0xff, ETH_ALEN))
+#define ether_addr_copy(dst, src) ((void)memcpy(dst, src, ETH_ALEN))
+#define ether_addr_equal(a, b) (!memcmp(a, b, ETH_ALEN))
+static inline bool is_zero_ether_addr(const u8 *addr)
+{
+	return ether_addr_equal(addr, (const u8[ETH_ALEN]){ 0 });
+}
+static inline bool is_broadcast_ether_addr(const u8 *addr)
+{
+	static const u8 broadcast[ETH_ALEN] = { 255, 255, 255, 255, 255, 255 };
+
+	return ether_addr_equal(addr, broadcast);
+}
+static inline bool is_link_local_ether_addr(const u8 *addr)
+{
+	return !memcmp(addr, "\x01\x80\xc2\x00\x00", 5) && addr[5] < 16;
+}
+#define is_unicast_ether_addr(addr) (!is_multicast_ether_addr(addr))
+#define eth_skb_pad(skb) skb_put_padto(skb, ETH_ZLEN)
+unsigned int eth_get_headlen(const struct net_device *dev, const void *data, unsigned int length);
+typedef int (*ll_addr_op)(struct net_device *, const unsigned char *);
+int __dev_uc_sync(struct net_device *dev, ll_addr_op add, ll_addr_op remove);
+void __dev_uc_unsync(struct net_device *dev, ll_addr_op remove);
+
 void eth_hw_addr_set(struct net_device *dev, const u8 *address);
 void eth_hw_addr_random(struct net_device *dev);
 int eth_prepare_mac_addr_change(struct net_device *dev, void *address);
@@ -225,7 +281,7 @@ static inline bool is_multicast_ether_addr(const u8 *address)
 }
 static inline bool is_valid_ether_addr(const u8 *address)
 {
-	return !(address[0] & 1) && (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]);
+	return is_unicast_ether_addr(address) && !is_zero_ether_addr(address);
 }
 
 #define netif_addr_lock_bh(net) local_bh_disable()
@@ -244,6 +300,9 @@ static inline struct netdev_queue *netdev_get_tx_queue(const struct net_device *
 	BUG_ON(index >= dev->num_tx_queues);
 	return &dev->tx[index];
 }
+#define netif_tx_start_all_queues netif_tx_wake_all_queues
+#define __netif_subqueue_stopped(net, index) netif_tx_queue_stopped(netdev_get_tx_queue(net, index))
+#define netdev_tx_sent_queue(queue, bytes) ((void)__netdev_tx_sent_queue(queue, bytes, false))
 #define netif_tx_queue_stopped(queue) ((queue)->stopped)
 #define netif_xmit_stopped(queue) ((queue)->stopped)
 #define netif_tx_stop_queue(queue) ((void)((queue)->stopped = true))
@@ -324,6 +383,11 @@ void napi_synchronize(const struct napi_struct *napi);
 void __napi_schedule(struct napi_struct *napi);
 bool napi_complete_done(struct napi_struct *napi, int work);
 bool napi_if_scheduled_mark_missed(struct napi_struct *napi);
+#define dev_alloc_pages(order) alloc_pages(GFP_ATOMIC, order)
+#define dev_page_is_reusable(page) (!page_is_pfmemalloc(page) && page_to_nid(page) == numa_mem_id())
+#define net_prefetch prefetch
+#define napi_build_skb build_skb
+int netif_rx(struct sk_buff *skb);
 struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int size);
 /* Hands a received frame to the native side and releases the buffer. */
 void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb);

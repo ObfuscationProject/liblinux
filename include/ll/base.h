@@ -102,6 +102,7 @@ typedef __builtin_va_list va_list;
 #define __printf(text, first) __attribute__((format(__printf__, text, first)))
 #define __noreturn __attribute__((noreturn))
 #define fallthrough __attribute__((fallthrough))
+#define ____cacheline_internodealigned_in_smp __aligned(L1_CACHE_BYTES)
 #define ____cacheline_aligned_in_smp __aligned(L1_CACHE_BYTES)
 
 #define L1_CACHE_BYTES 64
@@ -127,6 +128,7 @@ typedef __builtin_va_list va_list;
 #define S64_MAX 0x7fffffffffffffffll
 #define INT_MAX S32_MAX
 #define INT_MIN (-INT_MAX - 1)
+#define USHRT_MAX U16_MAX
 #define UINT_MAX U32_MAX
 #define LONG_MAX ((long)(~0ul >> 1))
 #define ULONG_MAX (~0ul)
@@ -147,6 +149,7 @@ typedef __builtin_va_list va_list;
 #define offsetof(type, member) __builtin_offsetof(type, member)
 #define container_of(pointer, type, member) \
 	({ const volatile void *member_ = (pointer); (type *)((char *)member_ - offsetof(type, member)); })
+#define sizeof_field(type, field) sizeof(((type *)0)->field)
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define BIT(n) (1ul << (n))
 #define BIT_ULL(n) (1ull << (n))
@@ -217,11 +220,14 @@ static inline size_t ll_struct_bytes(size_t head, size_t element, size_t count)
 #define ENODATA 61
 #define EPROTO 71
 #define EOVERFLOW 75
+#define EMSGSIZE 90
+#define EPROTONOSUPPORT 93
 #define EOPNOTSUPP 95
 #define EADDRNOTAVAIL 99
 #define ENETDOWN 100
 #define ETIME 62
 #define ECONNRESET 104
+#define ENOBUFS 105
 #define ETIMEDOUT 110
 #define EALREADY 114
 #define EPROBE_DEFER 517
@@ -273,12 +279,14 @@ static inline bool IS_ERR_OR_NULL(const void *pointer)
 #define le16_to_cpup(pointer) le16_to_cpu(*(pointer))
 #define be16_to_cpup(pointer) be16_to_cpu(*(pointer))
 #define le16_to_cpus(pointer) ((void)(pointer))
+#define be16_to_cpus(pointer) cpu_to_be16s(pointer)
 #define cpu_to_be16s(pointer) ((void)(*(pointer) = htons(*(pointer))))
 #define upper_32_bits(x) ((u32)((u64)(x) >> 32))
 #define lower_32_bits(x) ((u32)(x))
 
 /* A field of a register, described by its mask. */
 #define FIELD_GET(mask, value) ((__typeof__(mask))(((value) & (mask)) / ((mask) & -(mask))))
+#define FIELD_MAX(mask) FIELD_GET(mask, mask)
 #define FIELD_PREP(mask, value) (((__typeof__(mask))(value) * ((mask) & -(mask))) & (mask))
 /* Divides in place and gives the remainder. */
 #define do_div(value, divisor) ({ const u32 rest_ = (u32)((value) % (divisor)); (value) /= (divisor); rest_; })

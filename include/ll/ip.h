@@ -32,10 +32,18 @@ struct ipv6hdr {
 struct tcphdr {
 	__be16 source, dest;
 	__be32 seq, ack_seq;
-	u16 flags;
+	union {
+		u16 flags;
+		struct { u16 reserved : 4, doff : 4, control : 8; };
+	};
 	__be16 window;
 	__sum16 check;
 	__be16 urg_ptr;
+};
+struct sctphdr {
+	__be16 source, dest;
+	__be32 vtag;
+	__le32 checksum;
 };
 struct udphdr {
 	__be16 source, dest, len;
@@ -52,6 +60,9 @@ struct udphdr {
 #define udp_hdr(skb) ((struct udphdr *)skb_transport_header(skb))
 
 /* Segments and checksums that the native side never asks for. */
+__sum16 csum_fold(__wsum sum);
+__wsum csum_partial(const void *data, int length, __wsum sum);
+void csum_replace_by_diff(__sum16 *check, __wsum diff);
 unsigned int skb_tcp_all_headers(const struct sk_buff *skb);
 void tcp_v6_gso_csum_prep(struct sk_buff *skb);
 __sum16 csum_tcpudp_magic(__be32 source, __be32 target, u32 length, u8 protocol, __wsum sum);
