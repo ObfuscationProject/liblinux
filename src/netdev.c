@@ -66,7 +66,7 @@ void free_netdev(struct net_device *dev)
 
 int register_netdevice(struct net_device *dev)
 {
-	BUG_ON(!ll_rtnl.taken);
+	BUG_ON(ll_rtnl.owner != current);
 	if (device || !is_valid_ether_addr(dev->dev_addr) || !dev->netdev_ops || !dev->netdev_ops->ndo_start_xmit)
 		return -EINVAL;
 	/* A driver may leave the number to the kernel. This is the only device. */
@@ -227,9 +227,9 @@ bool ll_net_send(void)
 			break;
 		device->more = waiting > 1;
 		local_bh_disable();
-		ll_lock(&queue->locked);
+		ll_spin_lock(&queue->locked);
 		result = device->netdev_ops->ndo_start_xmit(skb, device);
-		ll_unlock(&queue->locked);
+		ll_spin_unlock(&queue->locked);
 		local_bh_enable();
 		if (result == NETDEV_TX_BUSY) {
 			++ll_shared->link.stats.tx_busy;
@@ -363,12 +363,12 @@ void netif_tx_lock_bh(struct net_device *dev)
 {
 	local_bh_disable();
 	for (unsigned int i = 0; i < dev->num_tx_queues; ++i)
-		ll_lock(&dev->tx[i].locked);
+		ll_spin_lock(&dev->tx[i].locked);
 }
 void netif_tx_unlock_bh(struct net_device *dev)
 {
 	for (unsigned int i = 0; i < dev->num_tx_queues; ++i)
-		ll_unlock(&dev->tx[i].locked);
+		ll_spin_unlock(&dev->tx[i].locked);
 	local_bh_enable();
 }
 bool netdev_xmit_more(void)

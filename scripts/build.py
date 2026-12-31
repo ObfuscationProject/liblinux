@@ -30,7 +30,9 @@ TARGETS = {
     "aarch64": ["-mgeneral-regs-only", "-mno-outline-atomics"],
 }
 COMMON = ["-std=gnu11", "-ffreestanding", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-          "-Wno-missing-field-initializers", "-Wno-sign-compare", "-Wno-pointer-sign"]
+          "-Wno-missing-field-initializers", "-Wno-sign-compare", "-Wno-pointer-sign",
+          # A waiter on the stack leaves its list before the function returns, which GCC cannot see.
+          "-Wno-dangling-pointer"]
 # The driver as its own project builds it: signedness and unused results are not its concern.
 IMPORTED = ["-Wno-unused-value", "-Wno-maybe-uninitialized", "-Wno-unused-function"]
 
@@ -159,13 +161,31 @@ def manifest(arch: str, bus: str, program: Path) -> bytes:
                        image_pages, 1, 0, 0) + b"".join(found)
 
 
+def host(args: argparse.Namespace, name: str) -> tuple[Path, list[str]]:
+    """Where a hosted test is built, and how."""
+    return (args.build / ("host-sanitized" if args.sanitize else "host") / name,
+            ["-g", "-O1", *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else [])])
+
+
+def test_threads(args: argparse.Namespace) -> None:
+    """The part of the runtime that runs things, without a driver."""
+    out, flags = host(args, "threads")
+    out.mkdir(parents=True, exist_ok=True)
+    files = [ROOT / "src" / f"{name}.c" for name in ("exec", "thread", "memory", "text", "time")]
+    subprocess.run([args.cc, *COMMON, *flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE", "-I", ROOT / "include",
+                    "-I", ROOT / "exchange", "-I", ROOT / "src", *files, ROOT / "tests" / "threads.c", "-o", out / "test"],
+                   check=True)
+    subprocess.run([out / "test"], check=True, timeout=60)
+
+
 def test(args: argparse.Namespace) -> None:
+    if args.driver is None:
+        test_threads(args)
     tree = unpack(args.archives, args.build / "linux")
     for driver, about in PIN["drivers"].items():
         if args.driver not in (None, driver):
             continue
-        out = args.build / ("host-sanitized" if args.sanitize else "host") / driver
-        flags = ["-g", "-O1", *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else [])]
+        out, flags = host(args, driver)
         objects = compile_all(args.cc, [*flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE"], driver, tree, out)
         model = "virtio" if about["bus"] == "virtio" else "pci"
         card = [f'-DCARD="card_{about["card"]}.h"'] if "card" in about else []

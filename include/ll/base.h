@@ -142,6 +142,8 @@ static inline size_t ll_struct_bytes(size_t head, size_t element, size_t count)
 #define EADDRNOTAVAIL 99
 #define ENETDOWN 100
 #define ETIMEDOUT 110
+/* Never leaves the kernel: a signal arrived while a request waited. */
+#define ERESTARTSYS 512
 
 #define MAX_ERRNO 4095
 static inline void *ERR_PTR(long error)

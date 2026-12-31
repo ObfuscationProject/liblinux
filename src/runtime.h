@@ -4,6 +4,7 @@
 #define LL_RUNTIME_H
 
 #include <ll/net.h>
+#include <ll/thread.h>
 #include "liblinux/pci.h"
 
 /* memory.c: pages and small blocks out of one granted range */
@@ -13,16 +14,28 @@ size_t ll_heap_used(void);
 /* exec.c */
 void ll_exec_init(void);
 /*
- * Runs due timers, work and polls. A driver that runs out of memory queues itself again at
+ * Runs due timers, polls, work and threads. A driver that runs out of memory queues itself again at
  * once, so one turn is bounded. False when something is left for after the next wait.
  */
 bool ll_exec_run(void);
-/* Only soft timers and polls, for a worker that sleeps in the middle of something. */
-bool ll_exec_soft(void);
-/* Ends the domain when the caller holds a lock that forbids sleeping. */
+/* The caller holds a lock that forbids sleeping, or is an interrupt handler, a timer or a poll. */
+bool ll_exec_atomic(void);
+/* Ends the domain in that case. */
 void ll_exec_may_sleep(void);
 /* Ticks until the next timer or leftover, at most limit. */
 u32 ll_exec_next(u32 limit);
+
+/* thread.c */
+void ll_thread_init(void);
+/* It starts at the next turn and is gone when the function returns. NULL without memory. */
+struct task_struct *ll_thread_create(void (*function)(void *data), void *data, const char *name);
+bool ll_thread_ready(void);
+/* One thread until it sleeps. False when none may run. */
+bool ll_thread_run(void);
+/* Sleeps in the state that the caller has set, at most until so many ticks from the last event. */
+void ll_thread_pause(unsigned long ticks);
+/* Where the supervisor accepts a call from a thread: its own stack, below what is in use. NULL there. */
+void *ll_thread_main_stack(void);
 
 /* time.c, for a bus that has a clock */
 void ll_time_init(void);

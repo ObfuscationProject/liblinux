@@ -263,17 +263,17 @@ void netif_tx_wake_all_queues(struct net_device *dev);
 	netdev_tx_completed_queue(netdev_get_tx_queue(net, 0), packets, bytes)
 #define netdev_reset_queue(net) netdev_tx_reset_queue(netdev_get_tx_queue(net, 0))
 #define dev_trans_start(net) (netdev_get_tx_queue(net, 0)->trans_start)
-#define __netif_tx_lock(queue, cpu) ((void)(cpu), ll_lock(&(queue)->locked))
-#define __netif_tx_unlock(queue) ll_unlock(&(queue)->locked)
+#define __netif_tx_lock(queue, cpu) ((void)(cpu), ll_spin_lock(&(queue)->locked))
+#define __netif_tx_unlock(queue) ll_spin_unlock(&(queue)->locked)
 static inline bool __netif_tx_trylock(struct netdev_queue *queue)
 {
 	if (queue->locked)
 		return false;
-	ll_lock(&queue->locked);
+	ll_spin_lock(&queue->locked);
 	return true;
 }
-#define __netif_tx_lock_bh(queue) do { local_bh_disable(); ll_lock(&(queue)->locked); } while (0)
-#define __netif_tx_unlock_bh(queue) do { ll_unlock(&(queue)->locked); local_bh_enable(); } while (0)
+#define __netif_tx_lock_bh(queue) do { local_bh_disable(); ll_spin_lock(&(queue)->locked); } while (0)
+#define __netif_tx_unlock_bh(queue) do { ll_spin_unlock(&(queue)->locked); local_bh_enable(); } while (0)
 /* Only for the checkers of lock order. */
 #define __netif_tx_acquire(queue) ((void)(queue))
 #define __netif_tx_release(queue) ((void)(queue))
