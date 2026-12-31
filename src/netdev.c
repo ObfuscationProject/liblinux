@@ -2,11 +2,23 @@
 /* One Ethernet device between its driver and the frame rings of the exchange. */
 #include "runtime.h"
 #include <ll/ethtool.h>
+#include <ll/time.h>
 #include <ll/xdp.h>
 
 ll_net *ll_shared;
 u64 ll_generation;
+u64 ll_net_finished;
 static struct net_device *device;
+/* Frames of the native side that the driver did not take yet. It owns at most this many. */
+static struct sk_buff *backlog[LL_NET_COUNT];
+static unsigned int waiting;
+
+void ll_net_init(void)
+{
+	device = NULL;
+	ll_net_finished = 0;
+	waiting = 0;
+}
 
 struct net_device *ll_netdev(void)
 {
@@ -57,9 +69,24 @@ int register_netdevice(struct net_device *dev)
 	BUG_ON(!ll_rtnl.taken);
 	if (device || !is_valid_ether_addr(dev->dev_addr) || !dev->netdev_ops || !dev->netdev_ops->ndo_start_xmit)
 		return -EINVAL;
+	/* A driver may leave the number to the kernel. This is the only device. */
+	if (strcmp(dev->name, "eth%d") == 0)
+		strscpy(dev->name, "eth0");
+	if (dev->watchdog_timeo <= 0)
+		dev->watchdog_timeo = 5 * HZ;
 	device = dev;
 	dev->registered = true;
 	return 0;
+}
+
+int register_netdev(struct net_device *dev)
+{
+	int result;
+
+	rtnl_lock();
+	result = register_netdevice(dev);
+	rtnl_unlock();
+	return result;
 }
 
 void unregister_netdev(struct net_device *dev)
@@ -80,16 +107,17 @@ int ll_net_open(void)
 		result = device->netdev_ops->ndo_validate_addr(device);
 	if (!result) {
 		device->running = true;
+		/* The native side filters by itself and does not say which groups it wants. */
+		device->flags |= IFF_UP | IFF_ALLMULTI;
 		if (device->netdev_ops->ndo_open)
 			result = device->netdev_ops->ndo_open(device);
 	}
 	if (!result) {
-		device->flags |= IFF_UP;
 		if (device->netdev_ops->ndo_set_rx_mode)
 			device->netdev_ops->ndo_set_rx_mode(device);
-		netif_tx_wake_all_queues(device);
 	} else {
 		device->running = false;
+		device->flags &= ~(unsigned int)IFF_UP;
 	}
 	rtnl_unlock();
 	return result;
@@ -106,57 +134,120 @@ void ll_net_close(void)
 	if (device->netdev_ops->ndo_stop)
 		device->netdev_ops->ndo_stop(device);
 	rtnl_unlock();
+	ll_net_take();
+}
+
+static void drop(void)
+{
+	for (unsigned int i = 0; i < waiting; ++i)
+		kfree_skb(backlog[i]);
+	waiting = 0;
 }
 
 /*
- * The native side owns at most as many frames as there are transmit pages and waits for one
- * device completion per frame. A frame that the driver neither sends nor refuses would leave
- * that count wrong for ever, so it ends the domain.
+ * The supervisor wants the ring empty before every wait. A frame that cannot be kept is lost
+ * like one on a cable. ll_net_finished counts it, unless the bus promised to send each one.
  */
-bool ll_net_send(void)
+void ll_net_take(void)
 {
 	ll_frame *frame;
-	bool any = false;
 	int found;
 
-	if (!device || !device->running)
-		return false;
 	while ((found = ll_frame_peek(&ll_shared->tx, ll_generation, &frame)) > 0) {
-		struct netdev_queue *queue = netdev_get_tx_queue(device, 0);
-		const unsigned int before = ll_virtio_sending();
-		struct sk_buff *skb;
-		netdev_tx_t result;
+		const unsigned int room = device ? ALIGN(device->needed_headroom, 16u) : 0;
+		/* Devices want at least the shortest Ethernet frame. */
+		struct sk_buff *skb = alloc_skb(room + max_t(u32, frame->length, ETH_ZLEN), GFP_ATOMIC);
 
-		/* Without a link the driver stops the queue. It still takes a frame that was on its way. */
-		if (queue->stopped && device->carrier)
-			break;
-		skb = alloc_skb(device->needed_headroom + 16u + frame->length, GFP_ATOMIC);
-		if (!skb)
-			break;
-		skb_reserve(skb, (int)ALIGN(device->needed_headroom, 16u));
+		if (waiting == ARRAY_SIZE(backlog))
+			ll_panic("too many frames of the native side");
+		if (!skb) {
+			if (!ll_bus_drops() && device->running)
+				ll_panic("no memory for a frame of the native side");
+			++ll_shared->link.stats.tx_busy;
+			++ll_net_finished;
+			ll_frame_release(&ll_shared->tx);
+			continue;
+		}
+		skb_reserve(skb, (int)room);
 		skb_put_data(skb, frame->data, frame->length);
+		skb->native = true;
 		skb->dev = device;
 		skb->protocol = ((const struct ethhdr *)skb->data)->h_proto;
 		skb_reset_mac_header(skb);
 		skb_set_network_header(skb, ETH_HLEN);
-		device->more = ll_shared->tx.tail - ll_shared->tx.head > 1;
+		ll_frame_release(&ll_shared->tx);
+		backlog[waiting++] = skb;
+	}
+	if (found < 0)
+		ll_panic("corrupt transmit ring");
+	if (!device || !device->running || (ll_bus_drops() && !device->carrier))
+		drop();
+}
+
+/* A driver that keeps its queue stopped for too long is told, and resets its device. */
+static void watch(void)
+{
+	struct netdev_queue *queue;
+
+	if (!device || !device->running || !device->present || !device->carrier ||
+	    !device->netdev_ops->ndo_tx_timeout)
+		return;
+	queue = netdev_get_tx_queue(device, 0);
+	if (!queue->stopped || !time_after(jiffies, queue->trans_start + (unsigned long)device->watchdog_timeo))
+		return;
+	queue->trans_start = jiffies;
+	device->netdev_ops->ndo_tx_timeout(device, 0);
+}
+
+bool ll_net_waiting(void)
+{
+	return waiting != 0;
+}
+
+/*
+ * The native side waits for one completion per frame. With a bus that sees each frame leave, a
+ * frame that the driver neither sends nor refuses would leave that count wrong for ever, so it
+ * ends the domain.
+ */
+bool ll_net_send(void)
+{
+	bool any = false;
+
+	ll_net_take();
+	watch();
+	while (waiting) {
+		struct netdev_queue *queue = netdev_get_tx_queue(device, 0);
+		struct sk_buff *skb = backlog[0];
+		const u64 before = ll_bus_sending();
+		const unsigned int length = skb->len;
+		netdev_tx_t result;
+
+		/* Without a link the driver stops the queue. It still takes a frame that was on its way. */
+		if (queue->stopped && (device->carrier || ll_bus_drops()))
+			break;
+		device->more = waiting > 1;
 		local_bh_disable();
 		ll_lock(&queue->locked);
 		result = device->netdev_ops->ndo_start_xmit(skb, device);
 		ll_unlock(&queue->locked);
 		local_bh_enable();
 		if (result == NETDEV_TX_BUSY) {
-			kfree_skb(skb);
 			++ll_shared->link.stats.tx_busy;
 			break;
 		}
-		if (ll_virtio_sending() != before + 1)
+		if (!ll_bus_sent(before))
 			ll_panic("the driver dropped a frame of the native side");
-		ll_frame_release(&ll_shared->tx);
+		if (ll_bus_drops()) {
+			++ll_shared->link.stats.tx_packets;
+			ll_shared->link.stats.tx_bytes += length;
+		}
+		queue->trans_start = jiffies;
+		--waiting;
+		memmove(backlog, backlog + 1, waiting * sizeof(backlog[0]));
 		any = true;
 	}
-	if (found < 0)
-		ll_panic("corrupt transmit ring");
+	if (waiting && !ll_bus_drops())
+		ll_panic("no room for a frame of the native side");
 	return any;
 }
 
@@ -164,17 +255,29 @@ void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
 {
 	static u8 frame[LL_FRAME_MAX];
 	ll_net_stats *stats = &ll_shared->link.stats;
+	unsigned int length;
 	int put = 0;
 
 	(void)napi;
 	__skb_push(skb, ETH_HLEN);
-	if (skb->len <= sizeof(frame) && !skb_copy_bits(skb, 0, frame, (int)skb->len))
-		put = ll_frame_put(&ll_shared->rx, ll_generation, frame, skb->len);
+	length = skb->len + (skb->vlan_present ? VLAN_HLEN : 0);
+	if (length <= sizeof(frame)) {
+		const unsigned int head = skb->vlan_present ? 2 * ETH_ALEN : 0;
+
+		/* The device took the tag off. The native side wants the frame as it was on the cable. */
+		skb_copy_bits(skb, 0, frame, (int)head);
+		if (head) {
+			memcpy(frame + head, &skb->vlan_proto, 2);
+			memcpy(frame + head + 2, &(__be16){ htons(skb->vlan_tci) }, 2);
+		}
+		skb_copy_bits(skb, (int)head, frame + (length - skb->len) + head, (int)(skb->len - head));
+		put = ll_frame_put(&ll_shared->rx, ll_generation, frame, length);
+	}
 	if (put < 0)
 		ll_panic("corrupt receive ring");
 	if (put) {
 		++stats->rx_packets;
-		stats->rx_bytes += skb->len;
+		stats->rx_bytes += length;
 	} else {
 		++stats->rx_dropped;
 	}
@@ -188,7 +291,6 @@ void ll_net_publish(u64 config)
 	link->generation = ll_generation;
 	for (unsigned int i = 0; i < ETH_ALEN; ++i)
 		link->mac[i] = (u8)(config >> (8 * i));
-	/* As the supervisor read it just now. The driver hears of a change in the next slice. */
 	link->up = device && device->running && (config >> 48 & 1);
 }
 
@@ -269,6 +371,46 @@ void netdev_tx_completed_queue(struct netdev_queue *queue, unsigned int packets,
 void netdev_tx_reset_queue(struct netdev_queue *queue)
 {
 	queue->sent = queue->done = 0;
+}
+
+/* The driver's own count, which ndo_get_stats64 fills from the device. */
+struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev, struct rtnl_link_stats64 *stats)
+{
+	memset(stats, 0, sizeof(*stats));
+	if (dev->netdev_ops->ndo_get_stats64)
+		dev->netdev_ops->ndo_get_stats64(dev, stats);
+	return stats;
+}
+
+netdev_features_t passthru_features_check(struct sk_buff *skb, struct net_device *dev, netdev_features_t features)
+{
+	(void)skb, (void)dev;
+	return features;
+}
+
+/* The checksum of Ethernet, least significant bit first and not inverted at the end. */
+u32 ether_crc_le(int length, const u8 *data)
+{
+	u32 crc = ~0u;
+
+	while (length-- > 0) {
+		crc ^= *data++;
+		for (unsigned int bit = 0; bit < 8; ++bit)
+			crc = (crc >> 1) ^ (crc & 1 ? 0xedb88320u : 0);
+	}
+	return crc;
+}
+
+/* The key spreads flows over queues. It protects nothing, so the time is enough of a seed. */
+void netdev_rss_key_fill(void *key, size_t size)
+{
+	u64 state = ll_clock();
+	u8 *out = key;
+
+	for (size_t i = 0; i < size; ++i) {
+		state = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9ull + i;
+		out[i] = (u8)(state >> 56);
+	}
 }
 
 void eth_hw_addr_set(struct net_device *dev, const u8 *address)

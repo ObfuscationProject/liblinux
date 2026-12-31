@@ -4,7 +4,8 @@
 
 u64 ll_device;
 static ll_exchange *wire;
-static u64 sequence, events;
+static u64 sequence, events, parked;
+static bool stopping, attached;
 
 static void enter(void)
 {
@@ -17,45 +18,53 @@ static void enter(void)
 #endif
 }
 
-static bool try_call(u16 operation, u64 handle, u32 offset, u64 value, ll_message *reply)
+/* False when the supervisor did not answer this very request. */
+static bool transact(ll_message *message)
 {
-	const ll_message request = {
-		.size = sizeof(request),
-		.operation = operation,
-		.generation = ll_generation,
-		.sequence = ++sequence,
-		.handle = handle,
-		.offset = offset,
-		.value = value,
-	};
+	const u16 operation = message->operation;
 
-	if (ll_put(&wire->commands, &request) != 1)
+	message->size = sizeof(*message);
+	message->generation = ll_generation;
+	message->sequence = ++sequence;
+	if (ll_put(&wire->commands, message) != 1)
 		return false;
 	enter();
-	return ll_get(&wire->replies, reply) == 1 && reply->size == sizeof(*reply) && reply->operation == operation &&
-	       reply->generation == ll_generation && reply->sequence == request.sequence && !reply->status;
+	return ll_get(&wire->replies, message) == 1 && message->size == sizeof(*message) &&
+	       message->operation == operation && message->generation == ll_generation && message->sequence == sequence;
+}
+
+bool ll_busy(void)
+{
+	return sequence - parked > 256;
+}
+
+u32 ll_request(ll_message *message)
+{
+	if (!transact(message))
+		ll_panic("a malformed answer");
+	return message->status;
 }
 
 u64 ll_call(u16 operation, u64 handle, u32 offset, u64 value, u64 *result_handle)
 {
-	ll_message reply;
+	ll_message message = { .operation = operation, .handle = handle, .offset = offset, .value = value };
 
-	if (!try_call(operation, handle, offset, value, &reply))
+	if (ll_request(&message))
 		ll_panic("the supervisor refused an operation");
 	if (result_handle)
-		*result_handle = reply.handle;
-	return reply.value;
+		*result_handle = message.handle;
+	return message.value;
 }
 
 void ll_panic(const char *reason)
 {
-	ll_message reply;
+	ll_message message = { .operation = LL_ABORT, .handle = ll_device };
 
 	ll_log("%s", reason);
 #ifdef LL_HOST
 	ll_host_end(reason);
 #endif
-	(void)try_call(LL_ABORT, ll_device, 0, 0, &reply);
+	(void)transact(&message);
 	__builtin_trap();
 }
 
@@ -65,27 +74,31 @@ void ll_refuse(const char *name)
 	ll_panic("the driver reached an operation that the domain does not offer");
 }
 
-/* One event: true to go on, false to stop. */
-static bool wait_event(void)
+void ll_wait(u32 ticks)
 {
 	ll_message event;
 
-	/* Look again soon while a frame is out, in case its completion raises no interrupt. */
-	ll_call(LL_ARM, ll_device, 0, ll_exec_next(ll_virtio_sending() ? 1 : 25), NULL);
-	ll_call(LL_WAIT, ll_device, 0, 0, NULL);
+	if (attached) {
+		ll_net_take();
+		ll_net_publish(ll_bus_link());
+	}
+	ll_call(LL_ARM, ll_device, 0, ticks, NULL);
+	ll_call(LL_WAIT, ll_device, 0, ll_bus_completed(), NULL);
+	parked = sequence;
 	if (ll_get(&wire->events, &event) != 1 || event.size != sizeof(event) || event.generation != ll_generation ||
 	    event.sequence != ++events || event.status || event.handle != ll_device)
 		ll_panic("a malformed event");
 	jiffies = event.value;
 	switch (event.operation) {
 	case LL_SHUTDOWN:
-		return false;
+		stopping = true;
+		break;
 	case LL_IRQ:
-		ll_call(LL_IRQ_ACK, ll_device, 0, event.sequence, NULL);
-		return true;
+		ll_bus_interrupt(&event);
+		break;
 	case LL_TIMER:
 	case LL_NET_WAKE:
-		return true;
+		break;
 	default:
 		ll_panic("an unknown event");
 	}
@@ -102,8 +115,6 @@ static void settle(void)
 	do
 		done = ll_exec_run();
 	while (ll_net_send() && done);
-	if (ll_shared->tx.head != ll_shared->tx.tail)
-		ll_panic("no memory or no room for a frame of the native side");
 }
 
 /* Returns after an orderly stop, with everything the driver owned given back. */
@@ -118,25 +129,26 @@ void ll_main(ll_exchange *exchange, ll_net *net, void *heap, size_t heap_size)
 #endif
 	wire = exchange;
 	ll_shared = net;
-	sequence = events = 0;
+	sequence = events = parked = 0;
+	stopping = attached = false;
 	ll_generation = exchange->header.generation;
 	ll_device = exchange->header.device;
-	if (!ll_net_compatible(&exchange->header, target))
+	if (!ll_bus_compatible(&exchange->header, target))
 		ll_panic("an incompatible supervisor");
 	ll_heap_init(heap, heap_size);
 	ll_exec_init();
-	ll_virtio_init(exchange, net);
-	ll_virtio_refill();
+	ll_net_init();
+	ll_bus_init(heap, heap_size);
 	if (ll_module_init() || !ll_netdev())
 		ll_panic("the driver did not take the device");
 	if (ll_net_open())
 		ll_panic("the driver did not open the device");
-	do {
-		ll_virtio_config();
-		ll_virtio_service();
+	attached = true;
+	while (!stopping) {
+		ll_bus_slice();
 		settle();
-		ll_net_publish(ll_call(LL_NET_CONFIG, ll_device, 0, 0, NULL));
-	} while (wait_event());
+		ll_wait(ll_bus_next(ll_exec_next(ll_net_waiting() ? 1 : 25)));
+	}
 	ll_net_close();
 	ll_module_exit();
 	(void)ll_exec_run();
@@ -148,10 +160,14 @@ void ll_main(ll_exchange *exchange, ll_net *net, void *heap, size_t heap_size)
 void ll_entry(void);
 void ll_entry(void)
 {
-	ll_message reply;
+	ll_message message = { .operation = LL_STOP };
+	ll_exchange *const exchange = (ll_exchange *)LL_SHARED_BASE;
+	size_t size;
+	void *const heap = ll_bus_heap(&exchange->header, &size);
 
-	ll_main((ll_exchange *)LL_SHARED_BASE, (ll_net *)LL_NET_BASE, (void *)LL_HEAP_BASE, LL_HEAP_PAGES * LL_PAGE);
-	(void)try_call(LL_STOP, ll_device, 0, 0, &reply);
+	ll_main(exchange, (ll_net *)LL_NET_BASE, heap, size);
+	message.handle = ll_device;
+	(void)transact(&message);
 	__builtin_trap();
 }
 #endif
