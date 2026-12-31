@@ -31,6 +31,59 @@ static inline int atomic_add_return(int change, atomic_t *value)
 {
 	return __atomic_add_fetch(&value->counter, change, __ATOMIC_SEQ_CST);
 }
+static inline int atomic_fetch_add(int change, atomic_t *value)
+{
+	return __atomic_fetch_add(&value->counter, change, __ATOMIC_SEQ_CST);
+}
+static inline int atomic_cmpxchg(atomic_t *value, int old, int next)
+{
+	__atomic_compare_exchange_n(&value->counter, &old, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return old;
+}
+#define ATOMIC_INIT(value) { value }
+#define atomic_read_acquire(value) __atomic_load_n(&(value)->counter, __ATOMIC_ACQUIRE)
+#define atomic_set_release(value, next) __atomic_store_n(&(value)->counter, next, __ATOMIC_RELEASE)
+#define atomic_add(change, value) ((void)atomic_add_return(change, value))
+#define atomic_sub(change, value) ((void)atomic_add_return(-(change), value))
+#define atomic_inc_return(value) atomic_add_return(1, value)
+#define atomic_dec_return(value) atomic_add_return(-1, value)
+#define atomic_fetch_inc(value) atomic_fetch_add(1, value)
+#define atomic_inc(value) ((void)atomic_add_return(1, value))
+#define atomic_dec(value) ((void)atomic_add_return(-1, value))
+#define atomic_dec_and_test(value) (atomic_add_return(-1, value) == 0)
+static inline bool atomic_inc_not_zero(atomic_t *value)
+{
+	int now = atomic_read(value);
+
+	while (now) {
+		const int seen = atomic_cmpxchg(value, now, now + 1);
+
+		if (seen == now)
+			return true;
+		now = seen;
+	}
+	return false;
+}
+
+typedef struct {
+	s64 counter;
+} atomic64_t;
+#define ATOMIC64_INIT(value) { value }
+#define atomic64_read(value) READ_ONCE((value)->counter)
+#define atomic64_set(value, next) WRITE_ONCE((value)->counter, next)
+#define atomic64_add_return(change, value) __atomic_add_fetch(&(value)->counter, change, __ATOMIC_SEQ_CST)
+#define atomic64_fetch_add(change, value) __atomic_fetch_add(&(value)->counter, change, __ATOMIC_SEQ_CST)
+#define atomic64_add(change, value) ((void)atomic64_add_return(change, value))
+#define atomic64_inc(value) ((void)atomic64_add_return(1, value))
+#define atomic64_inc_return(value) atomic64_add_return(1, value)
+typedef atomic64_t atomic_long_t;
+#define atomic_long_read(value) ((long)atomic64_read(value))
+#define atomic_long_set(value, next) atomic64_set(value, next)
+#define atomic_long_inc(value) atomic64_inc(value)
+
+#define refcount_read(count) atomic_read(&(count)->refs)
+#define refcount_inc_not_zero(count) atomic_inc_not_zero(&(count)->refs)
+#define REFCOUNT_INIT(value) { { value } }
 static inline void refcount_set(refcount_t *count, int value)
 {
 	atomic_set(&count->refs, value);
@@ -63,6 +116,10 @@ static inline bool test_bit(long bit, const volatile unsigned long *bits)
 static inline bool test_and_set_bit(long bit, volatile unsigned long *bits)
 {
 	return (__atomic_fetch_or(&bits[bit / 64], 1ul << (bit % 64), __ATOMIC_SEQ_CST) >> (bit % 64)) & 1;
+}
+static inline bool test_and_clear_bit(long bit, volatile unsigned long *bits)
+{
+	return (__atomic_fetch_and(&bits[bit / 64], ~(1ul << (bit % 64)), __ATOMIC_SEQ_CST) >> (bit % 64)) & 1;
 }
 static inline unsigned long ll_next_bit(const unsigned long *bits, unsigned long count, unsigned long from)
 {
@@ -151,7 +208,26 @@ void cond_resched(void);
 #define rcu_dereference_protected(pointer, condition) (pointer)
 #define rcu_assign_pointer(pointer, value) __atomic_store_n(&(pointer), value, __ATOMIC_RELEASE)
 #define RCU_INIT_POINTER(pointer, value) WRITE_ONCE(pointer, value)
+#define rcu_dereference_check(pointer, condition) READ_ONCE(pointer)
+#define rcu_dereference_raw(pointer) READ_ONCE(pointer)
+#define rcu_pointer_handoff(pointer) (pointer)
+#define rcu_read_lock_held() true
+#define rcu_replace_pointer(pointer, value, condition) \
+	({ __auto_type before_ = (pointer); (void)(condition); rcu_assign_pointer(pointer, value); before_; })
 #define synchronize_rcu() barrier()
+/*
+ * The caller itself may be a reader and go on with what it gives away. The function therefore
+ * runs from the loop, between two threads.
+ */
+struct rcu_head {
+	struct rcu_head *next;
+	void (*func)(struct rcu_head *head);
+	void *memory;
+};
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head));
+void ll_kfree_rcu(struct rcu_head *head, void *memory);
+#define kfree_rcu(pointer, field) ({ __auto_type gone_ = (pointer); if (gone_) ll_kfree_rcu(&gone_->field, gone_); })
+void rcu_barrier(void);
 #define synchronize_net() synchronize_rcu()
 
 /* Statistics that a 64-bit reader can never see half written. */
@@ -249,10 +325,17 @@ int timer_delete_sync(struct timer_list *timer);
 #define timer_pending(timer) (!list_empty(&(timer)->entry))
 
 struct work_struct;
+/* A queue whose items run in their order, one at a time. NULL stands for the common one. */
+struct workqueue_struct {
+	const char *name;
+	bool ordered, busy;
+	unsigned int waiting;
+};
 typedef void (*work_func_t)(struct work_struct *work);
 struct work_struct {
 	struct list_head entry;
 	work_func_t func;
+	struct workqueue_struct *queue;
 	/* How often the function was started. */
 	unsigned int starts;
 	u16 disabled;
@@ -268,8 +351,30 @@ void ll_init_work(struct work_struct *work, work_func_t func);
 #define INIT_WORK(item, func) ll_init_work(item, func)
 #define INIT_DELAYED_WORK(item, func) \
 	do { ll_init_work(&(item)->work, func); INIT_LIST_HEAD(&(item)->timer); (item)->armed = false; } while (0)
-bool schedule_work(struct work_struct *work);
-bool schedule_delayed_work(struct delayed_work *work, unsigned long delay);
+#define WQ_UNBOUND 1u
+#define WQ_MEM_RECLAIM 2u
+#define WQ_HIGHPRI 4u
+#define system_wq ((struct workqueue_struct *)NULL)
+#define system_unbound_wq system_wq
+#define system_highpri_wq system_wq
+#define system_percpu_wq system_wq
+#define system_dfl_wq system_wq
+#define system_long_wq system_wq
+struct workqueue_struct *ll_alloc_queue(const char *name, bool ordered);
+#define alloc_ordered_workqueue(name, flags, ...) ((void)(flags), ll_alloc_queue(name, true))
+#define alloc_workqueue(name, flags, most, ...) ((void)(flags), ll_alloc_queue(name, (most) == 1))
+void flush_workqueue(struct workqueue_struct *queue);
+void destroy_workqueue(struct workqueue_struct *queue);
+bool queue_work(struct workqueue_struct *queue, struct work_struct *work);
+bool queue_delayed_work(struct workqueue_struct *queue, struct delayed_work *work, unsigned long delay);
+/* Starts the time over. True when it was already running. */
+bool mod_delayed_work(struct workqueue_struct *queue, struct delayed_work *work, unsigned long delay);
+bool flush_delayed_work(struct delayed_work *work);
+#define schedule_work(work) queue_work(system_wq, work)
+#define schedule_delayed_work(work, delay) queue_delayed_work(system_wq, work, delay)
+#define to_delayed_work(item) container_of(item, struct delayed_work, work)
+#define work_pending(item) ((item)->pending)
+#define delayed_work_pending(item) ((item)->armed || (item)->work.pending)
 bool flush_work(struct work_struct *work);
 bool cancel_work_sync(struct work_struct *work);
 bool cancel_delayed_work_sync(struct delayed_work *work);

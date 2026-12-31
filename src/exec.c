@@ -18,6 +18,7 @@ static unsigned int bh_off, spinning;
 struct worker {
 	struct list_head entry;
 	struct work_struct *work;
+	struct workqueue_struct *queue;
 	struct task_struct *task;
 	bool idle;
 };
@@ -26,6 +27,7 @@ static struct worker keeper;
 static struct list_head workers = LIST_HEAD_INIT(workers);
 static unsigned int worker_count;
 static DECLARE_WAIT_QUEUE_HEAD(finished);
+static struct rcu_head *given_away;
 
 void ll_exec_init(void)
 {
@@ -37,6 +39,7 @@ void ll_exec_init(void)
 	init_waitqueue_head(&finished);
 	mutex_init(&ll_rtnl);
 	keeper = (struct worker){ 0 };
+	given_away = NULL;
 	worker_count = 0;
 	bh_off = spinning = 0;
 	ll_thread_init();
@@ -94,16 +97,27 @@ static struct worker *runner(const struct work_struct *work)
 	return NULL;
 }
 
-/* One item never runs twice at the same time. */
+/* One item never runs twice at the same time, and an ordered queue has one at work. */
 static struct work_struct *next_work(void)
 {
 	for (struct list_head *at = works.next; at != &works; at = at->next) {
 		struct work_struct *const work = list_entry(at, struct work_struct, entry);
 
-		if (!runner(work))
+		if (!runner(work) && !(work->queue && work->queue->ordered && work->queue->busy))
 			return work;
 	}
 	return NULL;
+}
+
+static bool withdraw(struct work_struct *work)
+{
+	const bool was = work->pending;
+
+	list_del_init(&work->entry);
+	work->pending = false;
+	if (was && work->queue && !--work->queue->waiting)
+		wake_up_all(&finished);
+	return was;
 }
 
 static void serve(void *data)
@@ -115,13 +129,18 @@ static void serve(void *data)
 		struct work_struct *const work = next_work();
 
 		if (work) {
-			list_del_init(&work->entry);
-			work->pending = false;
+			withdraw(work);
 			++work->starts;
 			self->work = work;
+			self->queue = work->queue;
+			if (self->queue)
+				self->queue->busy = true;
 			work->func(work);
 			/* The function may have freed its item. */
 			self->work = NULL;
+			if (self->queue)
+				self->queue->busy = false;
+			self->queue = NULL;
 			BUG_ON(ll_exec_atomic() || ll_rtnl.owner == current);
 			wake_up_all(&finished);
 			schedule();
@@ -153,11 +172,14 @@ static void hire(void)
 	++worker_count;
 }
 
-bool schedule_work(struct work_struct *work)
+bool queue_work(struct workqueue_struct *queue, struct work_struct *work)
 {
 	if (work->disabled || work->pending)
 		return false;
 	work->pending = true;
+	work->queue = queue;
+	if (queue)
+		++queue->waiting;
 	list_add_tail(&work->entry, &works);
 	if (keeper.idle)
 		wake_up_process(keeper.task);
@@ -182,15 +204,6 @@ bool flush_work(struct work_struct *work)
 		return false;
 	wait_event(finished, (int)(work->starts - last) > 0 || (!runner(work) && (work->starts == last || !work->pending)));
 	return true;
-}
-
-static bool withdraw(struct work_struct *work)
-{
-	const bool was = work->pending;
-
-	list_del_init(&work->entry);
-	work->pending = false;
-	return was;
 }
 
 bool cancel_work_sync(struct work_struct *work)
@@ -226,24 +239,86 @@ bool enable_work(struct work_struct *work)
 	return !--work->disabled;
 }
 
-bool schedule_delayed_work(struct delayed_work *work, unsigned long delay)
+struct workqueue_struct *ll_alloc_queue(const char *name, bool ordered)
+{
+	struct workqueue_struct *const queue = kzalloc(sizeof(*queue), GFP_KERNEL);
+
+	if (queue) {
+		queue->name = name;
+		queue->ordered = ordered;
+	}
+	return queue;
+}
+
+static bool in_use(const struct workqueue_struct *queue)
+{
+	const struct worker *worker;
+
+	if (queue->waiting)
+		return true;
+	list_for_each_entry(worker, &workers, entry)
+		if (worker->queue == queue)
+			return true;
+	return false;
+}
+
+void flush_workqueue(struct workqueue_struct *queue)
+{
+	const struct worker *worker;
+
+	BUG_ON(!queue);
+	list_for_each_entry(worker, &workers, entry)
+		BUG_ON(worker->queue == queue && worker->task == current);
+	wait_event(finished, !in_use(queue));
+}
+
+void destroy_workqueue(struct workqueue_struct *queue)
+{
+	flush_workqueue(queue);
+	kfree(queue);
+}
+
+bool queue_delayed_work(struct workqueue_struct *queue, struct delayed_work *work, unsigned long delay)
 {
 	if (!delay)
-		return !work->armed && schedule_work(&work->work);
+		return !work->armed && queue_work(queue, &work->work);
 	if (work->work.disabled || work->work.pending || work->armed)
 		return false;
 	work->armed = true;
+	work->work.queue = queue;
 	work->expires = jiffies + delay;
 	list_add_tail(&work->timer, &timers);
 	return true;
 }
 
-bool cancel_delayed_work_sync(struct delayed_work *work)
+static bool disarm(struct delayed_work *work)
 {
 	const bool was = work->armed;
 
 	list_del_init(&work->timer);
 	work->armed = false;
+	return was;
+}
+
+bool mod_delayed_work(struct workqueue_struct *queue, struct delayed_work *work, unsigned long delay)
+{
+	const bool armed = disarm(work), was = withdraw(&work->work) || armed;
+
+	queue_delayed_work(queue, work, delay);
+	return was;
+}
+
+bool flush_delayed_work(struct delayed_work *work)
+{
+	if (disarm(work))
+		queue_work(work->work.queue, &work->work);
+	return flush_work(&work->work);
+}
+
+bool cancel_delayed_work_sync(struct delayed_work *work)
+{
+	const bool was = disarm(work);
+
 	return cancel_work_sync(&work->work) || was;
 }
 
@@ -297,7 +372,7 @@ static u32 until(unsigned long expires, u32 limit)
 
 u32 ll_exec_next(u32 limit)
 {
-	if (!list_empty(&polls) || ll_thread_ready() || next_work())
+	if (!list_empty(&polls) || given_away || ll_thread_ready() || next_work())
 		return 1;
 	for (struct list_head *at = timers.next; at != &timers; at = at->next)
 		limit = until(list_entry(at, struct delayed_work, timer)->expires, limit);
@@ -418,6 +493,37 @@ static bool run_next_poll(void)
 	return false;
 }
 
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+	head->func = func;
+	head->next = given_away;
+	given_away = head;
+}
+
+static void free_memory(struct rcu_head *head)
+{
+	kfree(head->memory);
+}
+
+void ll_kfree_rcu(struct rcu_head *head, void *memory)
+{
+	head->memory = memory;
+	call_rcu(head, free_memory);
+}
+
+/* The caller may sleep, so it is no reader. */
+void rcu_barrier(void)
+{
+	while (given_away) {
+		struct rcu_head *const head = given_away;
+
+		given_away = head->next;
+		local_bh_disable();
+		head->func(head);
+		local_bh_enable();
+	}
+}
+
 bool ll_exec_run(void)
 {
 	unsigned int turns = 64;
@@ -430,9 +536,10 @@ bool ll_exec_run(void)
 			continue;
 		list_del_init(at);
 		work->armed = false;
-		schedule_work(&work->work);
+		queue_work(work->work.queue, &work->work);
 	}
 	BUG_ON(ll_exec_atomic());
+	rcu_barrier();
 	while (turns && run_timer())
 		--turns;
 	for (; turns; --turns) {

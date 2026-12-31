@@ -124,17 +124,26 @@ static inline size_t ll_struct_bytes(size_t head, size_t element, size_t count)
 #define EIO 5
 #define ENXIO 6
 #define E2BIG 7
+#define EBADF 9
 #define EAGAIN 11
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14
 #define EBUSY 16
 #define EEXIST 17
+#define EXDEV 18
 #define ENODEV 19
 #define EINVAL 22
+#define ENFILE 23
+#define EMFILE 24
+#define ENOTTY 25
 #define EFBIG 27
 #define ENOSPC 28
+#define ESPIPE 29
+#define EPIPE 32
 #define ERANGE 34
+#define EDEADLK 35
+#define ENOSYS 38
 #define ENODATA 61
 #define EPROTO 71
 #define EOVERFLOW 75
@@ -142,6 +151,8 @@ static inline size_t ll_struct_bytes(size_t head, size_t element, size_t count)
 #define EADDRNOTAVAIL 99
 #define ENETDOWN 100
 #define ETIMEDOUT 110
+#define EALREADY 114
+#define ECANCELED 125
 /* Never leaves the kernel: a signal arrived while a request waited. */
 #define ERESTARTSYS 512
 

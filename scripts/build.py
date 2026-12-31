@@ -169,7 +169,7 @@ def host(args: argparse.Namespace, name: str) -> tuple[Path, list[str]]:
 
 # Tests of a part of the runtime without a driver, and the files that they need.
 PARTS = {
-    "threads": ("exec", "thread", "memory", "text", "time"),
+    "threads": ("exec", "thread", "lock", "memory", "text", "time"),
     "tables": ("list", "tree", "idr", "memory", "text"),
 }
 
