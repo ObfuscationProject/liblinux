@@ -5,7 +5,7 @@
 
 #include <ll/net.h>
 #include <ll/thread.h>
-#include "liblinux/pci.h"
+#include "liblinux/graphics.h"
 
 /* memory.c: pages and small blocks out of one granted range */
 void ll_heap_init(void *base, size_t size);
@@ -61,27 +61,44 @@ u64 ll_bus_sending(void);
 bool ll_bus_sent(u64 before);
 u64 ll_bus_completed(void);
 
+/* The service: netdev.c for a network card, graphics.c for a graphics card. */
+extern const u32 ll_service;
+void ll_service_init(void *shared);
+/* The driver is there. Ends the domain when it did not take the device. */
+void ll_service_start(void);
+void ll_service_stop(void);
+/* Before the worker parks. */
+void ll_service_park(void);
+/* Hands work of the native side to the driver. True when there was any. */
+bool ll_service_run(void);
+/* Some is left for soon. */
+bool ll_service_waiting(void);
+/* False for an event that it does not know. */
+bool ll_service_event(const ll_message *event);
+/*
+ * How many frames a poll may hand over now, at most its weight. Zero while the native side has
+ * not taken the last ones, so that the rest waits in the card.
+ */
+int ll_service_budget(int weight);
+/* The last line of text, for the supervisor's log when the domain ends. */
+void ll_service_log(const char *line);
+
 /* netdev.c */
 extern ll_net *ll_shared;
 extern u64 ll_generation;
 /* Frames of the native side that the driver gave back. */
 extern u64 ll_net_finished;
 struct net_device *ll_netdev(void);
-void ll_net_init(void);
-int ll_net_open(void);
-void ll_net_close(void);
-/* Empties the ring of the native side. */
-void ll_net_take(void);
-/* Hands frames of the native side to the driver. True when there were any. */
-bool ll_net_send(void);
-/* Frames wait for the driver to start its queue. */
-bool ll_net_waiting(void);
-void ll_net_publish(u64 config);
-/*
- * How many frames a poll may hand over now, at most its weight. Zero while the native side has
- * not taken the last ones, so that the rest waits in the card.
- */
-int ll_net_budget(int weight);
+
+/* graphics.c and screen.c */
+struct device;
+/* A node below /dev appears or goes away. */
+void ll_node_add(const char *name, u32 device);
+void ll_node_remove(u32 device);
+/* Zero serial: there is no picture now. */
+void ll_screen_new(const ll_screen *screen);
+/* Brings a part of the screen's memory to the screen. */
+int ll_screen_show(u32 x, u32 y, u32 width, u32 height);
 
 /*
  * main.c: one operation of the exchange. The first returns the status and leaves the answer in

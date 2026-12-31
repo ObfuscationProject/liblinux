@@ -90,10 +90,8 @@ void ll_wait(u32 ticks)
 {
 	ll_message event;
 
-	if (attached) {
-		ll_net_take();
-		ll_net_publish(ll_bus_link());
-	}
+	if (attached)
+		ll_service_park();
 	ll_call(LL_ARM, ll_device, 0, ticks, NULL);
 	ll_call(LL_WAIT, ll_device, 0, ll_bus_completed(), NULL);
 	parked = sequence;
@@ -109,10 +107,10 @@ void ll_wait(u32 ticks)
 		ll_bus_interrupt(&event);
 		break;
 	case LL_TIMER:
-	case LL_NET_WAKE:
 		break;
 	default:
-		ll_panic("an unknown event");
+		if (!ll_service_event(&event))
+			ll_panic("an unknown event");
 	}
 }
 
@@ -126,11 +124,11 @@ static void settle(void)
 	 */
 	do
 		done = ll_exec_run();
-	while (ll_net_send() && done);
+	while (ll_service_run() && done);
 }
 
 /* Returns after an orderly stop, with everything the driver owned given back. */
-void ll_main(ll_exchange *exchange, ll_net *net, void *heap, size_t heap_size)
+void ll_main(ll_exchange *exchange, void *shared, void *heap, size_t heap_size)
 {
 #ifdef LL_HOST
 	const u32 target = exchange->header.target;
@@ -140,7 +138,6 @@ void ll_main(ll_exchange *exchange, ll_net *net, void *heap, size_t heap_size)
 	const u32 target = LL_X86_64;
 #endif
 	wire = exchange;
-	ll_shared = net;
 	sequence = events = parked = 0;
 	stopping = attached = false;
 	ll_generation = exchange->header.generation;
@@ -149,19 +146,18 @@ void ll_main(ll_exchange *exchange, ll_net *net, void *heap, size_t heap_size)
 		ll_panic("an incompatible supervisor");
 	ll_heap_init(heap, heap_size);
 	ll_exec_init();
-	ll_net_init();
+	ll_service_init(shared);
 	ll_bus_init(heap, heap_size);
-	if (ll_module_init() || !ll_netdev())
+	if (ll_module_init())
 		ll_panic("the driver did not take the device");
-	if (ll_net_open())
-		ll_panic("the driver did not open the device");
+	ll_service_start();
 	attached = true;
 	while (!stopping) {
 		ll_bus_slice();
 		settle();
-		ll_wait(ll_bus_next(ll_exec_next(ll_net_waiting() ? 1 : 25)));
+		ll_wait(ll_bus_next(ll_exec_next(ll_service_waiting() ? 1 : 25)));
 	}
-	ll_net_close();
+	ll_service_stop();
 	ll_module_exit();
 	(void)ll_exec_run();
 	ll_log("stopped with %zu bytes in use", ll_heap_used());
@@ -177,7 +173,7 @@ void ll_entry(void)
 	size_t size;
 	void *const heap = ll_bus_heap(&exchange->header, &size);
 
-	ll_main(exchange, (ll_net *)LL_NET_BASE, heap, size);
+	ll_main(exchange, (void *)LL_NET_BASE, heap, size);
 	message.handle = ll_device;
 	(void)transact(&message);
 	__builtin_trap();

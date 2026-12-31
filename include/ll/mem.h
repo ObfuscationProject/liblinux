@@ -14,6 +14,13 @@
 #define __GFP_ZERO 0x100u
 #define __GFP_NOWARN 0x200u
 #define __GFP_COMP 0x400u
+#define __GFP_ACCOUNT 0u
+/* Running out ends the domain. */
+#define __GFP_NOFAIL 0x1000u
+#define GFP_KERNEL_ACCOUNT GFP_KERNEL
+#define ARCH_KMALLOC_MINALIGN 16
+/* Devices see the caches, so a buffer may share a line with other data. */
+#define ARCH_DMA_MINALIGN 8
 
 /* Memory comes only from what the supervisor granted. Running out returns NULL. */
 void *ll_alloc(size_t size, gfp_t flags);
@@ -69,6 +76,8 @@ struct page {
 struct page *ll_alloc_pages(gfp_t flags, unsigned int order);
 #define alloc_pages(flags, order) ll_alloc_pages(flags, order)
 #define alloc_page(flags) ll_alloc_pages(flags, 0)
+/* Other pages belong to a buffer. */
+bool ll_page_in_heap(const struct page *page);
 void __free_pages(struct page *page, unsigned int order);
 #define __free_page(page) __free_pages(page, 0)
 void get_page(struct page *page);

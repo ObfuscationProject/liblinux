@@ -57,6 +57,11 @@ void *page_address(const struct page *page)
 	return pages_base + (size_t)(page - table) * PAGE_SIZE;
 }
 
+bool ll_page_in_heap(const struct page *page)
+{
+	return page >= table && page < table + page_count;
+}
+
 struct page *virt_to_page(const void *address)
 {
 	const size_t index = (size_t)((const char *)address - pages_base) / PAGE_SIZE;

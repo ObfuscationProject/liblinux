@@ -12,9 +12,13 @@ static struct net_device *device;
 /* Frames of the native side that the driver did not take yet. It owns at most this many. */
 static struct sk_buff *backlog[LL_NET_COUNT];
 static unsigned int waiting;
+static void take(void);
 
-void ll_net_init(void)
+const u32 ll_service = LL_ETHERNET;
+
+void ll_service_init(void *shared)
 {
+	ll_shared = shared;
 	device = NULL;
 	ll_net_finished = 0;
 	waiting = 0;
@@ -92,12 +96,12 @@ int register_netdev(struct net_device *dev)
 void unregister_netdev(struct net_device *dev)
 {
 	BUG_ON(device != dev);
-	ll_net_close();
+	ll_service_stop();
 	device = NULL;
 	dev->registered = false;
 }
 
-int ll_net_open(void)
+static int open(void)
 {
 	int result = 0;
 
@@ -123,7 +127,15 @@ int ll_net_open(void)
 	return result;
 }
 
-void ll_net_close(void)
+void ll_service_start(void)
+{
+	if (!device)
+		ll_panic("the driver did not take the device");
+	if (open())
+		ll_panic("the driver did not open the device");
+}
+
+void ll_service_stop(void)
 {
 	if (!device || !device->running)
 		return;
@@ -134,7 +146,7 @@ void ll_net_close(void)
 	if (device->netdev_ops->ndo_stop)
 		device->netdev_ops->ndo_stop(device);
 	rtnl_unlock();
-	ll_net_take();
+	take();
 }
 
 static void drop(void)
@@ -148,7 +160,7 @@ static void drop(void)
  * The supervisor wants the ring empty before every wait. A frame that cannot be kept is lost
  * like one on a cable. ll_net_finished counts it, unless the bus promised to send each one.
  */
-void ll_net_take(void)
+static void take(void)
 {
 	ll_frame *frame;
 	int found;
@@ -199,7 +211,7 @@ static void watch(void)
 	device->netdev_ops->ndo_tx_timeout(device, 0);
 }
 
-bool ll_net_waiting(void)
+bool ll_service_waiting(void)
 {
 	return waiting != 0;
 }
@@ -209,11 +221,11 @@ bool ll_net_waiting(void)
  * frame that the driver neither sends nor refuses would leave that count wrong for ever, so it
  * ends the domain.
  */
-bool ll_net_send(void)
+bool ll_service_run(void)
 {
 	bool any = false;
 
-	ll_net_take();
+	take();
 	watch();
 	while (waiting) {
 		struct netdev_queue *queue = netdev_get_tx_queue(device, 0);
@@ -284,7 +296,7 @@ void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
 	kfree_skb(skb);
 }
 
-int ll_net_budget(int weight)
+int ll_service_budget(int weight)
 {
 	static bool full;
 	static unsigned long since;
@@ -303,10 +315,25 @@ int ll_net_budget(int weight)
 	return jiffies - since < 10 ? 0 : weight;
 }
 
-void ll_net_publish(u64 config)
+bool ll_service_event(const ll_message *event)
+{
+	/* The native side sent a frame, or took one after a full ring. */
+	return event->operation == LL_NET_WAKE;
+}
+
+void ll_service_log(const char *line)
+{
+	if (ll_shared)
+		memcpy(ll_shared->text, line, sizeof(ll_shared->text));
+}
+
+void ll_service_park(void)
 {
 	ll_net_link *link = &ll_shared->link;
+	u64 config;
 
+	take();
+	config = ll_bus_link();
 	link->generation = ll_generation;
 	for (unsigned int i = 0; i < ETH_ALEN; ++i)
 		link->mac[i] = (u8)(config >> (8 * i));

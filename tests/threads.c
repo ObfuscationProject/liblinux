@@ -2,6 +2,7 @@
 // Threads, work, locks and waiting without a driver. This file plays the supervisor's clock and the bus.
 #include "runtime.h"
 
+#include <ll/lock.h>
 #include <ll/time.h>
 
 int printf(const char*, ...);
@@ -28,7 +29,6 @@ static __noreturn void leave(int status)
         } \
     } while (0)
 
-ll_net* ll_shared;
 u64 ll_device, ll_generation;
 static u64 ticks, calls, parked;
 static const char* expected;
@@ -40,6 +40,11 @@ void ll_panic(const char* reason)
     if (!right)
         printf("panic: %s\n", reason);
     leave(right ? 7 : 1);
+}
+
+void ll_service_log(const char* line)
+{
+    (void)line;
 }
 
 void ll_host_log(const char* line)
@@ -88,7 +93,7 @@ void ll_bus_slice(void)
 {
 }
 
-int ll_net_budget(int weight)
+int ll_service_budget(int weight)
 {
     return weight;
 }
@@ -362,6 +367,233 @@ static void waiting(void)
     CHECK(!ll_heap_used());
 }
 
+// Threads that each want some of the locks, in an order of their own.
+enum { LOCKS = 6, WANTERS = 9 };
+static DEFINE_WW_CLASS(requests);
+static struct ww_mutex many[LOCKS];
+static struct wanter
+{
+    u32 seed;
+    unsigned rounds, retries;
+} wanters[WANTERS];
+static unsigned holder[LOCKS], unfinished;
+
+static u32 roll(struct wanter* self, u32 limit)
+{
+    self->seed = self->seed * 1103515245 + 12345;
+    return (self->seed >> 8) % limit;
+}
+
+static void want(void* data)
+{
+    struct wanter* self = data;
+    const unsigned name = (unsigned)(self - wanters) + 1;
+    while (self->rounds--)
+    {
+        unsigned order[LOCKS], count = 2 + roll(self, LOCKS - 1), slow = LOCKS;
+        for (unsigned i = 0; i < LOCKS; ++i)
+        {
+            const unsigned other = roll(self, i + 1);
+            order[i] = order[other];
+            order[other] = i;
+        }
+        if (name == WANTERS)
+        {
+            // One of them never says for which request it takes a lock.
+            CHECK(!ww_mutex_lock(&many[order[0]], NULL));
+            msleep(10);
+            ww_mutex_unlock(&many[order[0]]);
+            continue;
+        }
+        struct ww_acquire_ctx ctx;
+        bool mine[LOCKS] = {false};
+        ww_acquire_init(&ctx, &requests);
+        for (;;)
+        {
+            int result = 0;
+            if (slow != LOCKS)
+            {
+                ww_mutex_lock_slow(&many[slow], &ctx);
+                mine[slow] = true;
+            }
+            for (unsigned i = 0; i < count && !result; ++i)
+            {
+                result = ww_mutex_lock(&many[order[i]], &ctx);
+                CHECK(!result || (result == -EALREADY && mine[order[i]]) || result == -EDEADLK);
+                if (result == -EALREADY)
+                    result = 0;
+                else if (!result)
+                    mine[order[i]] = true;
+                else
+                    slow = order[i];
+                if (!roll(self, 3))
+                    msleep(10);
+            }
+            for (unsigned i = 0; i < LOCKS; ++i)
+                if (mine[i])
+                {
+                    CHECK(!holder[i] || !result);
+                    if (!result)
+                    {
+                        CHECK(!holder[i]);
+                        holder[i] = name;
+                    }
+                }
+            if (!result)
+                msleep(10);
+            for (unsigned i = 0; i < LOCKS; ++i)
+                if (mine[i])
+                {
+                    CHECK(result || holder[i] == name);
+                    holder[i] = 0;
+                    mine[i] = false;
+                    ww_mutex_unlock(&many[i]);
+                }
+            if (!result)
+                break;
+            ++self->retries;
+        }
+        ww_acquire_fini(&ctx);
+    }
+    --unfinished;
+}
+
+static void request_locks(void)
+{
+    unsigned retries = 0;
+    for (unsigned i = 0; i < LOCKS; ++i)
+        ww_mutex_init(&many[i], &requests);
+    for (unsigned i = 0; i < WANTERS; ++i)
+    {
+        wanters[i] = (struct wanter){.seed = i * 77 + 1, .rounds = 60};
+        CHECK(ll_thread_create(want, &wanters[i], "wanter"));
+        ++unfinished;
+    }
+    for (unsigned turns = 0; unfinished; ++turns)
+    {
+        CHECK(turns < 200000);
+        idle(1);
+    }
+    for (unsigned i = 0; i < WANTERS; ++i)
+        retries += wanters[i].retries;
+    for (unsigned i = 0; i < LOCKS; ++i)
+        ww_mutex_destroy(&many[i]);
+    // Both ways through the lock were taken.
+    CHECK(retries > 20);
+    idle(1);
+    CHECK(!ll_heap_used());
+}
+
+static DEFINE_SRCU(section);
+static DECLARE_RWSEM(shared_lock);
+
+static void reader(void* data)
+{
+    const char name = *(const char*)data;
+    const int index = srcu_read_lock(&section);
+    msleep(name == 'r' ? 60 : 120);
+    note(name);
+    srcu_read_unlock(&section, index);
+}
+
+static void read_shared(void* data)
+{
+    down_read(&shared_lock);
+    note(*(const char*)data);
+    msleep(40);
+    up_read(&shared_lock);
+}
+
+static struct rcu_head* reused;
+
+static void after_readers(struct rcu_head* head)
+{
+    CHECK(head == reused && ll_exec_atomic());
+    note('g');
+}
+
+static void readers(void)
+{
+    CHECK(ll_thread_create(reader, "r", "reader"));
+    idle(1);
+    // It waits for those that have begun and not for later ones.
+    synchronize_srcu(&section);
+    CHECK(traces("r"));
+    CHECK(ll_thread_create(reader, "s", "reader"));
+    idle(1);
+    const int own = srcu_read_lock(&section);
+    srcu_read_unlock(&section, own);
+    synchronize_srcu(&section);
+    synchronize_srcu(&section);
+    CHECK(traces("s"));
+
+    CHECK(ll_thread_create(read_shared, "a", "reader") && ll_thread_create(read_shared, "b", "reader"));
+    idle(1);
+    CHECK(traces("ab") && shared_lock.readers == 2);
+    down_write(&shared_lock);
+    CHECK(!shared_lock.readers && ll_thread_create(read_shared, "c", "reader"));
+    msleep(30);
+    CHECK(traces(""));
+    up_write(&shared_lock);
+    idle(1);
+    CHECK(traces("c"));
+    idle(20);
+    CHECK(!shared_lock.readers);
+
+    // What a reader gives away stays until it sleeps.
+    struct rcu_head head;
+    struct
+    {
+        int value;
+        struct rcu_head rcu;
+    }* element = kmalloc(sizeof(*element), GFP_KERNEL);
+    CHECK(element);
+    element->value = 5;
+    reused = &head;
+    rcu_read_lock();
+    call_rcu(&head, after_readers);
+    kfree_rcu(element, rcu);
+    CHECK(element->value == 5 && traces(""));
+    rcu_read_unlock();
+    idle(1);
+    CHECK(traces("g") && !ll_heap_used());
+}
+
+static void run_late(struct work_struct* work)
+{
+    CHECK(!to_delayed_work(work)->armed);
+    note('E');
+}
+
+static void queues(void)
+{
+    struct workqueue_struct *one = alloc_ordered_workqueue("one", 0), *wide = alloc_workqueue("wide", 0, 0);
+    struct job a = job('A', 50), b = job('B', 0), c = job('C', 0), d = job('D', 0);
+    struct delayed_work late;
+    CHECK(one && wide);
+    INIT_LIST_HEAD(&a.work.entry), INIT_LIST_HEAD(&b.work.entry);
+    INIT_LIST_HEAD(&c.work.entry), INIT_LIST_HEAD(&d.work.entry);
+    // In one queue they wait for each other, and the common one goes on.
+    CHECK(queue_work(one, &a.work) && queue_work(one, &b.work) && queue_work(wide, &c.work) && schedule_work(&d.work));
+    flush_workqueue(wide);
+    CHECK(traces("ACcDd") || traces("ACc"));
+    traced = 0;
+    flush_workqueue(one);
+    CHECK(trace[traced - 3] == 'a' && trace[traced - 2] == 'B' && trace[traced - 1] == 'b');
+    traced = 0;
+    // An item that was taken back is not waited for.
+    CHECK(queue_work(one, &a.work) && cancel_work_sync(&a.work) && !one->waiting);
+    flush_workqueue(one);
+    INIT_DELAYED_WORK(&late, run_late);
+    const unsigned long begin = jiffies;
+    CHECK(!mod_delayed_work(one, &late, 5) && mod_delayed_work(one, &late, 1000) && flush_delayed_work(&late));
+    CHECK(jiffies - begin < 5 && traces("E"));
+    destroy_workqueue(one);
+    destroy_workqueue(wide);
+    idle(20);
+    CHECK(!ll_heap_used());
+}
+
 static void lock_twice(void)
 {
     mutex_lock(&held);
@@ -457,6 +689,9 @@ int main(void)
     many_sleepers();
     locks();
     waiting();
+    request_locks();
+    readers();
+    queues();
     mistake(lock_twice, "a thread waits for a lock that it holds");
     mistake(sleep_with_lock, "BUG_ON");
     mistake(unlock_foreign, "BUG_ON");
@@ -465,6 +700,6 @@ int main(void)
     mistake(overflow, "a thread needs a larger stack");
 #endif
     free(heap);
-    printf("liblinux scope=hosted threads=pass work=pass locks=pass waiting=pass mistakes=pass\n");
+    printf("liblinux scope=hosted threads=pass work=pass locks=pass waiting=pass readers=pass mistakes=pass\n");
     return 0;
 }

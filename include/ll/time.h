@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Waiting and the time of day. Below two milliseconds a sleep keeps the CPU. A longer one
- * parks the worker, and interrupt handlers, timers and polls run meanwhile. Work does not:
- * it may need a lock that the sleeper holds.
+ * Waiting and the time of day. Below two milliseconds a sleep keeps the CPU. During a longer
+ * one interrupt handlers, timers, polls and other threads run.
  */
 #ifndef LL_TIME_H
 #define LL_TIME_H
