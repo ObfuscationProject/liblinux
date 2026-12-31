@@ -71,9 +71,8 @@ void ll_sleep(u64 nanoseconds)
 	}
 	end = ll_clock() + nanoseconds;
 	while ((now = ll_clock()) < end) {
-		ll_wait(ll_exec_next(min_t(u32, 25, DIV_ROUND_UP(end - now, LL_TICK_NS))));
-		ll_bus_slice();
-		(void)ll_exec_soft();
+		__set_current_state(TASK_UNINTERRUPTIBLE);
+		ll_thread_pause(DIV_ROUND_UP(end - now, LL_TICK_NS));
 	}
 }
 

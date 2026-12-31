@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* Locks, timers, work and polls on the domain's only worker. */
+/* Spinlocks, timers, work and polls on the domain's only worker. */
 #include "runtime.h"
 
 volatile unsigned long jiffies;
-struct mutex ll_rtnl;
+DEFINE_MUTEX(ll_rtnl);
 
 static struct list_head works = LIST_HEAD_INIT(works);
 static struct list_head timers = LIST_HEAD_INIT(timers);
@@ -11,42 +11,59 @@ static struct list_head polls = LIST_HEAD_INIT(polls);
 static struct list_head soft = LIST_HEAD_INIT(soft);
 static unsigned int bh_off, spinning;
 
+/*
+ * A thread that works through the queue. The first one always stays. Another starts when all are
+ * asleep in the middle of some work and more is queued, and it ends when nothing is left.
+ */
+struct worker {
+	struct list_head entry;
+	struct work_struct *work;
+	struct task_struct *task;
+	bool idle;
+};
+#define WORKERS 16u
+static struct worker keeper;
+static struct list_head workers = LIST_HEAD_INIT(workers);
+static unsigned int worker_count;
+static DECLARE_WAIT_QUEUE_HEAD(finished);
+
 void ll_exec_init(void)
 {
 	INIT_LIST_HEAD(&works);
 	INIT_LIST_HEAD(&timers);
 	INIT_LIST_HEAD(&polls);
 	INIT_LIST_HEAD(&soft);
+	INIT_LIST_HEAD(&workers);
+	init_waitqueue_head(&finished);
+	mutex_init(&ll_rtnl);
+	keeper = (struct worker){ 0 };
+	worker_count = 0;
 	bh_off = spinning = 0;
-}
-
-void ll_lock(bool *taken)
-{
-	BUG_ON(*taken);
-	*taken = true;
-}
-
-void ll_unlock(bool *taken)
-{
-	BUG_ON(!*taken);
-	*taken = false;
+	ll_thread_init();
 }
 
 void ll_spin_lock(bool *taken)
 {
-	ll_lock(taken);
+	BUG_ON(*taken);
+	*taken = true;
 	++spinning;
 }
 
 void ll_spin_unlock(bool *taken)
 {
-	ll_unlock(taken);
+	BUG_ON(!*taken);
+	*taken = false;
 	--spinning;
+}
+
+bool ll_exec_atomic(void)
+{
+	return bh_off || spinning;
 }
 
 void ll_exec_may_sleep(void)
 {
-	BUG_ON(bh_off || spinning);
+	BUG_ON(ll_exec_atomic());
 }
 
 void local_bh_disable(void)
@@ -60,25 +77,80 @@ void local_bh_enable(void)
 	--bh_off;
 }
 
-void cond_resched(void)
-{
-	barrier();
-}
-
 void ll_init_work(struct work_struct *work, work_func_t func)
 {
 	*work = (struct work_struct){ .func = func };
 	INIT_LIST_HEAD(&work->entry);
 }
 
-static void run_work(struct work_struct *work)
+static struct worker *runner(const struct work_struct *work)
 {
-	list_del_init(&work->entry);
-	work->pending = false;
-	work->running = true;
-	work->func(work);
-	/* The handler may have queued its item again, but it may not have freed it. */
-	work->running = false;
+	for (struct list_head *at = workers.next; at != &workers; at = at->next) {
+		struct worker *const worker = list_entry(at, struct worker, entry);
+
+		if (worker->work == work)
+			return worker;
+	}
+	return NULL;
+}
+
+/* One item never runs twice at the same time. */
+static struct work_struct *next_work(void)
+{
+	for (struct list_head *at = works.next; at != &works; at = at->next) {
+		struct work_struct *const work = list_entry(at, struct work_struct, entry);
+
+		if (!runner(work))
+			return work;
+	}
+	return NULL;
+}
+
+static void serve(void *data)
+{
+	struct worker *const self = data;
+
+	self->task = current;
+	for (;;) {
+		struct work_struct *const work = next_work();
+
+		if (work) {
+			list_del_init(&work->entry);
+			work->pending = false;
+			++work->starts;
+			self->work = work;
+			work->func(work);
+			/* The function may have freed its item. */
+			self->work = NULL;
+			BUG_ON(ll_exec_atomic() || ll_rtnl.owner == current);
+			wake_up_all(&finished);
+			schedule();
+		} else if (self == &keeper) {
+			self->idle = true;
+			__set_current_state(TASK_UNINTERRUPTIBLE);
+			schedule();
+			self->idle = false;
+		} else {
+			break;
+		}
+	}
+	list_del_init(&self->entry);
+	--worker_count;
+	kfree(self);
+}
+
+static void hire(void)
+{
+	struct worker *const worker = worker_count ? kzalloc(sizeof(*worker), GFP_KERNEL) : &keeper;
+
+	if (!worker || worker_count == WORKERS || !ll_thread_create(serve, worker, "worker")) {
+		/* The queue moves on when one of the others wakes up. */
+		if (worker != &keeper)
+			kfree(worker);
+		return;
+	}
+	list_add_tail(&worker->entry, &workers);
+	++worker_count;
 }
 
 bool schedule_work(struct work_struct *work)
@@ -87,43 +159,65 @@ bool schedule_work(struct work_struct *work)
 		return false;
 	work->pending = true;
 	list_add_tail(&work->entry, &works);
+	if (keeper.idle)
+		wake_up_process(keeper.task);
 	return true;
+}
+
+/* A thread that waits for the end of its own work never wakes up. */
+static void check_waiter(const struct work_struct *work)
+{
+	const struct worker *const worker = runner(work);
+
+	BUG_ON(worker && worker->task == current);
 }
 
 bool flush_work(struct work_struct *work)
 {
-	/* Waiting for the handler from inside the handler never ends. */
-	BUG_ON(work->running);
-	if (!work->pending)
+	/* Waits for the run that was asked for last, not for later ones. */
+	const unsigned int last = work->starts + work->pending;
+
+	check_waiter(work);
+	if (!work->pending && !runner(work))
 		return false;
-	run_work(work);
+	wait_event(finished, (int)(work->starts - last) > 0 || (!runner(work) && (work->starts == last || !work->pending)));
 	return true;
+}
+
+static bool withdraw(struct work_struct *work)
+{
+	const bool was = work->pending;
+
+	list_del_init(&work->entry);
+	work->pending = false;
+	return was;
 }
 
 bool cancel_work_sync(struct work_struct *work)
 {
-	const bool was = work->pending;
+	const bool was = withdraw(work);
 
-	BUG_ON(work->running);
-	list_del_init(&work->entry);
-	work->pending = false;
+	check_waiter(work);
+	/* Meanwhile the function cannot queue its item again. */
+	++work->disabled;
+	wait_event(finished, !runner(work));
+	--work->disabled;
 	return was;
 }
 
 bool disable_work(struct work_struct *work)
 {
-	const bool was = work->pending;
-
 	BUG_ON(!++work->disabled);
-	list_del_init(&work->entry);
-	work->pending = false;
-	return was;
+	return withdraw(work);
 }
 
 bool disable_work_sync(struct work_struct *work)
 {
-	BUG_ON(work->running);
-	return disable_work(work);
+	const bool was = disable_work(work);
+
+	check_waiter(work);
+	wait_event(finished, !runner(work));
+	return was;
 }
 
 bool enable_work(struct work_struct *work)
@@ -203,7 +297,7 @@ static u32 until(unsigned long expires, u32 limit)
 
 u32 ll_exec_next(u32 limit)
 {
-	if (!list_empty(&polls) || !list_empty(&works))
+	if (!list_empty(&polls) || ll_thread_ready() || next_work())
 		return 1;
 	for (struct list_head *at = timers.next; at != &timers; at = at->next)
 		limit = until(list_entry(at, struct delayed_work, timer)->expires, limit);
@@ -324,17 +418,6 @@ static bool run_next_poll(void)
 	return false;
 }
 
-bool ll_exec_soft(void)
-{
-	unsigned int turns = 64;
-
-	while (turns && run_timer())
-		--turns;
-	while (turns && run_next_poll())
-		--turns;
-	return turns != 0;
-}
-
 bool ll_exec_run(void)
 {
 	unsigned int turns = 64;
@@ -349,16 +432,17 @@ bool ll_exec_run(void)
 		work->armed = false;
 		schedule_work(&work->work);
 	}
-	BUG_ON(bh_off || spinning);
+	BUG_ON(ll_exec_atomic());
 	while (turns && run_timer())
 		--turns;
 	for (; turns; --turns) {
-		if (!run_next_poll()) {
-			if (list_empty(&works))
-				break;
-			run_work(list_first_entry(&works, struct work_struct, entry));
-		}
-		BUG_ON(bh_off || spinning || ll_rtnl.taken);
+		const bool polled = run_next_poll();
+
+		/* In turns, because a driver without memory asks for a poll again and again. */
+		if (!ll_thread_ready() && next_work())
+			hire();
+		if (!ll_thread_run() && !polled)
+			break;
 	}
 	return turns != 0;
 }

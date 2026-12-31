@@ -7,14 +7,26 @@ static ll_exchange *wire;
 static u64 sequence, events, parked;
 static bool stopping, attached;
 
+/* The supervisor accepts a call only from the stack that it gave, so a thread borrows it. */
 static void enter(void)
 {
 #ifdef LL_HOST
 	ll_host_enter();
-#elif defined(__aarch64__)
-	__asm__ volatile("svc #0x81" ::: "memory", "cc");
 #else
-	__asm__ volatile("int $0x81" ::: "memory", "cc");
+	void *const stack = ll_thread_main_stack();
+
+#if defined(__aarch64__)
+	if (stack)
+		__asm__ volatile("mov x19, sp; mov sp, %0; svc #0x81; mov sp, x19" :: "r"(stack) : "x19", "memory", "cc");
+	else
+		__asm__ volatile("svc #0x81" ::: "memory", "cc");
+#else
+	if (stack)
+		__asm__ volatile("mov %%rsp, %%rbx; mov %0, %%rsp; int $0x81; mov %%rbx, %%rsp" ::
+				 "r"(stack) : "rbx", "memory", "cc");
+	else
+		__asm__ volatile("int $0x81" ::: "memory", "cc");
+#endif
 #endif
 }
 

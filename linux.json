@@ -7,9 +7,15 @@
       "bus": "virtio",
       "files": "drivers/net/virtio_net."
     },
+    "virtio_net_pci": {
+      "bus": "virtio_pci",
+      "files": "drivers/net/virtio_net.",
+      "card": "virtio_net"
+    },
     "e1000e": {
       "bus": "pci",
-      "files": "drivers/net/ethernet/intel/e1000e/"
+      "files": "drivers/net/ethernet/intel/e1000e/",
+      "card": "82574l"
     }
   },
   "files": {

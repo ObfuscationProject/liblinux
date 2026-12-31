@@ -3,5 +3,6 @@
 #define LL_LINUX_WORKQUEUE_H
 
 #include <ll/sync.h>
+#include <ll/thread.h>
 
 #endif

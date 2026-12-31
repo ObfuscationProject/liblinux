@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Execution inside the domain: one worker, one logical CPU. Interrupt handlers, soft
- * interrupts, timers and work run one after another from the worker's loop, never in the
- * middle of other code. A lock therefore can only be found taken by a mistake, and such a
- * mistake ends the domain.
+ * interrupts and timers run one after another from the worker's loop, never in the middle of
+ * other code. Work and other threads change only where one sleeps. A spinlock therefore can
+ * only be found taken by a mistake, and such a mistake ends the domain. A mutex may be held by
+ * a thread that sleeps, and others wait for it.
  */
 #ifndef LL_SYNC_H
 #define LL_SYNC_H
@@ -22,6 +23,13 @@ static inline void INIT_LIST_HEAD(struct list_head *list)
 static inline bool list_empty(const struct list_head *list)
 {
 	return list->next == list;
+}
+static inline void list_add(struct list_head *entry, struct list_head *list)
+{
+	entry->prev = list;
+	entry->next = list->next;
+	list->next->prev = entry;
+	list->next = entry;
 }
 static inline void list_add_tail(struct list_head *entry, struct list_head *list)
 {
@@ -116,13 +124,13 @@ static inline unsigned long ll_next_bit(const unsigned long *bits, unsigned long
 typedef struct {
 	bool taken;
 } spinlock_t;
+struct task_struct;
 struct mutex {
-	bool taken;
+	struct task_struct *owner;
+	struct list_head waiters;
 };
 
-void ll_lock(bool *taken);
-void ll_unlock(bool *taken);
-/* The same, and no sleep until the unlock. */
+/* No sleep until the unlock. */
 void ll_spin_lock(bool *taken);
 void ll_spin_unlock(bool *taken);
 /* Soft interrupts are held back while the count is not zero. */
@@ -134,9 +142,17 @@ void local_bh_enable(void);
 #define spin_unlock(lock) ll_spin_unlock(&(lock)->taken)
 #define spin_lock_bh(lock) do { local_bh_disable(); spin_lock(lock); } while (0)
 #define spin_unlock_bh(lock) do { spin_unlock(lock); local_bh_enable(); } while (0)
-#define mutex_init(lock) ((void)((lock)->taken = false))
-#define mutex_lock(lock) ll_lock(&(lock)->taken)
-#define mutex_unlock(lock) ll_unlock(&(lock)->taken)
+static inline void mutex_init(struct mutex *lock)
+{
+	lock->owner = NULL;
+	INIT_LIST_HEAD(&lock->waiters);
+}
+#define mutex_destroy(lock) BUG_ON((lock)->owner)
+#define mutex_is_locked(lock) ((lock)->owner != NULL)
+void mutex_lock(struct mutex *lock);
+int mutex_lock_interruptible(struct mutex *lock);
+bool mutex_trylock(struct mutex *lock);
+void mutex_unlock(struct mutex *lock);
 
 #define cpu_relax() barrier()
 /* A driver may call this in a loop that waits for its device. The supervisor sees the call. */
@@ -147,7 +163,7 @@ void cond_resched(void);
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); spin_unlock(lock); } while (0)
 #define spin_lock_irq(lock) spin_lock(lock)
 #define spin_unlock_irq(lock) spin_unlock(lock)
-#define DEFINE_MUTEX(name) struct mutex name = { false }
+#define DEFINE_MUTEX(name) struct mutex name = { NULL, LIST_HEAD_INIT((name).waiters) }
 #define DEFINE_SPINLOCK(name) spinlock_t name = { false }
 #define might_sleep() barrier()
 
@@ -281,8 +297,10 @@ typedef void (*work_func_t)(struct work_struct *work);
 struct work_struct {
 	struct list_head entry;
 	work_func_t func;
+	/* How often the function was started. */
+	unsigned int starts;
 	u16 disabled;
-	bool pending, running;
+	bool pending;
 };
 struct delayed_work {
 	struct work_struct work;

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Virtio devices and queues. The hardware rings belong to the supervisor. A queue here keeps
- * the driver's buffers and hands their contents over through the leased pages of the exchange.
+ * Virtio devices and queues. In the profile with leased queues the rings belong to the supervisor
+ * and contents are copied. On a PCI function of its own the runtime has the rings.
  */
 #ifndef LL_VIRTIO_H
 #define LL_VIRTIO_H
@@ -127,14 +127,14 @@ int virtqueue_reset(struct virtqueue *queue, void (*recycle)(struct virtqueue *q
 #define virtqueue_dma_dev(queue) ((struct device *)&(queue)->vdev->dev)
 
 /*
- * A "device address" is the domain's own address of the buffer. The device never sees it:
- * contents are copied to and from leased pages when a buffer is handed over and comes back.
+ * With leased queues a "device address" is the domain's own address of the buffer. The device never
+ * sees it: contents are copied when a buffer is handed over and comes back.
  */
 dma_addr_t virtqueue_map_single_attrs(const struct virtqueue *queue, void *data, size_t size,
 				      enum dma_data_direction direction, unsigned long attributes);
 void virtqueue_unmap_single_attrs(const struct virtqueue *queue, dma_addr_t address, size_t size,
 				  enum dma_data_direction direction, unsigned long attributes);
-#define virtqueue_map_mapping_error(queue, address) ((void)(queue), !(address))
+#define virtqueue_map_mapping_error(queue, address) ((void)(queue), !(address) || (address) == ~(dma_addr_t)0)
 #define virtqueue_map_need_sync(queue, address) ((void)(queue), (void)(address), false)
 #define virtqueue_map_sync_single_range_for_cpu(queue, address, offset, size, direction) \
 	((void)(queue), (void)(address), (void)(offset), (void)(size), (void)(direction))

@@ -6,7 +6,8 @@
  */
 extern void ll_refuse(const char *name) __attribute__((noreturn));
 
-#define REFUSE(name) void name(void) { ll_refuse(#name); }
+/* A file of the runtime that has the real function replaces the one here. */
+#define REFUSE(name) __attribute__((weak)) void name(void) { ll_refuse(#name); }
 
 /* Queue changes need a control queue or a device reset by the driver. */
 REFUSE(virtqueue_add_sgs)

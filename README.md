@@ -10,18 +10,19 @@ in the hosted tests and in ObfuscationKernel under QEMU:
 
 | Driver | Device | How it reaches the device |
 | --- | --- | --- |
-| `drivers/net/virtio_net.c` | virtio network device | The supervisor owns the rings |
+| `drivers/net/virtio_net.c`, package `virtio_net` | virtio network device | The supervisor owns the rings |
+| The same file, package `virtio_net_pci` | virtio network device on PCI | The runtime owns the PCI function and the rings |
 | `drivers/net/ethernet/intel/e1000e/` | Intel gigabit cards, tested with QEMU's 82574L | The driver programs the PCI function itself |
 
 Real network cards have not been tried.
 
 | Path | Contents |
 | --- | --- |
-| `include/ll/` | The interfaces, grouped by subject: execution, memory, packets, network devices, PCI, virtio |
+| `include/ll/` | The interfaces, grouped by subject: execution, threads, memory, packets, network devices, PCI, virtio |
 | `include/linux/`, `include/net/` and others | The names under which drivers include them |
-| `src/` | The runtime. `virtio.c` and `pci.c` are the two buses, and an image has one of them |
+| `src/` | The runtime. An image has one bus: `virtio.c` (queues of the supervisor), `pci.c`, or `virtio_pci.c` on top of `pci.c` |
 | `exchange/liblinux/` | The kernel's exchange headers, copied from its SDK |
-| `tests/` | Models of the supervisor, the device and the peer that run a driver in a process, one per bus |
+| `tests/` | Models of the supervisor, the device and the peer that run a driver in a process. `card_*.h` are the cards for `pci.c`. `threads.c` needs no driver |
 | `linux.json` | The pinned Linux release, the drivers and the files taken from it |
 
 ## Build and test
@@ -42,16 +43,20 @@ Package and kernel must be built with the same version of the headers in `exchan
 
 ## How it works
 
-- **One worker.** Interrupt handlers, polls, timers and work run one after another. A lock is
-  never contended. Finding one taken is a mistake and ends the domain.
-- **A virtio device stays with the supervisor.** It programs the rings and lends pages. The
+- **One worker, several threads.** Interrupt handlers, polls and timers run one after another.
+  Work runs on threads with stacks of their own, which change only where one sleeps. A mutex may
+  be held by a sleeper, and others wait. A spinlock found taken is a mistake and ends the domain.
+- **A virtio device can stay with the supervisor.** It programs the rings and lends pages. The
   driver's queues are kept in memory, and buffers are copied to and from the lent pages.
+- **Or the runtime drives it over PCI.** `virtio_pci.c` finds the registers, chooses the features
+  and keeps split queues, with a vector for each queue or the shared line. It is written from the
+  Virtio 1.2 specification and serves drivers of other virtio devices as well.
 - **A PCI function belongs to the driver.** The supervisor maps its registers, gives memory
   whose bus addresses it publishes, and keeps the configuration header, the interrupt routing
   and the reset. Without an IOMMU nothing stops a wrong bus address, so such a driver needs the
   same trust as the kernel.
-- **Sleeping lets others run.** While the driver waits for two milliseconds or more, interrupt
-  handlers, timers and polls go on. Work does not, since it may need a lock that the sleeper holds.
+- **Sleeping lets others run.** While one part of the driver waits for two milliseconds or more,
+  everything else goes on. When all threads sleep in the middle of some work, another one starts.
 - **No pretended success.** A function that the offered features make unreachable ends the
   domain when it is called. `src/refuse.c` lists them all. Checksum and segmentation offload,
   several queues, packet programs, hardware clocks and suspend are not offered.
