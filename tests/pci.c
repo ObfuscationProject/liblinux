@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Runs the unmodified e1000e driver on the runtime in a process. This file plays the supervisor,
-// an 82574L card as its public datasheet describes it, and the peer at the other end of the cable.
+// Runs an unmodified driver of a PCI card on the runtime in a process. This file plays the supervisor
+// and the peer at the other end of the cable. CARD names the model of the card.
 #include "liblinux/pci.h"
 #include <setjmp.h>
 #include <stdbool.h>
@@ -29,7 +29,7 @@ static ll_net net;
 static const ll_u8 mac[6] = {0x52, 0x54, 0, 0x12, 0x34, 0x56};
 enum
 {
-    BAR_BYTES = 128 << 10,
+    WINDOW = 128 << 10, // more than any BAR of a model
     DEVICE = 9,
     GENERATION = 7,
 };
@@ -61,7 +61,7 @@ static struct
     ll_u64 now, armed, sequence, event, finished;
     unsigned waits, idle, slice, kind, vectors, coherent;
     ll_u32 pending;
-    bool masked, line, told, attached, mapped, master;
+    bool masked, line, told, attached, mapped[6], master;
     struct
     {
         void* memory;
@@ -70,53 +70,14 @@ static struct
     char last_log[128], reason[128];
 } d;
 
-// The card.
+// The cable as the tests move it, and a card that takes no more frames.
 static struct
 {
-    ll_u32 reg[BAR_BYTES / 4];
-    ll_u16 phy[32];
-    ll_u32 icr, ims;
-    bool cable, stuck, link;
-    unsigned resets, sent;
-    Frame part;
-} card;
-
-enum
-{
-    CTRL = 0,
-    STATUS = 0x8,
-    EECD = 0x10,
-    EERD = 0x14,
-    CTRL_EXT = 0x18,
-    MDIC = 0x20,
-    ICR = 0xc0,
-    ICS = 0xc8,
-    IMS = 0xd0,
-    IMC = 0xd8,
-    EIAC = 0xdc,
-    IVAR = 0xe4,
-    RCTL = 0x100,
-    TCTL = 0x400,
-    EXTCNF = 0xf00,
-    EEMNGCTL = 0x1010,
-    RDBAL = 0x2800,
-    RDLEN = 0x2808,
-    RDH = 0x2810,
-    RDT = 0x2818,
-    TDBAL = 0x3800,
-    TDLEN = 0x3808,
-    TDH = 0x3810,
-    TDT = 0x3818,
-    SWSM = 0x5b50,
-    LSC = 4,
-    RXQ0 = 1 << 20,
-    TXQ0 = 1 << 22,
-    OTHER = 1 << 24,
-};
-#define R(offset) card.reg[(offset) / 4]
+    bool cable, stuck;
+} machine;
 
 static jmp_buf ended;
-static _Alignas(65536) unsigned char registers[BAR_BYTES];
+static _Alignas(65536) unsigned char registers[6][WINDOW];
 static unsigned char* heap;
 static ll_u64 runs[LL_PCI_HEAP_PAGES / 16];
 
@@ -166,268 +127,34 @@ static void* dma(ll_u64 address, size_t size)
     return NULL;
 }
 
-// Turns causes into the vectors that the driver chose, or into the line.
-static void raise_interrupts(void)
-{
-    const ll_u32 on = card.icr & card.ims;
-    if (!on)
-    {
-        d.line = false;
-        return;
-    }
-    if (d.kind == LL_PCI_MSIX)
-    {
-        const ll_u32 cause[3] = {RXQ0, TXQ0, OTHER};
-        for (unsigned i = 0; i < 3; ++i)
-        {
-            const ll_u32 entry = R(IVAR) >> (8 * i);
-            if (!(on & cause[i]) || !(entry & 8))
-                continue;
-            CHECK((entry & 7) < d.vectors);
-            d.pending |= 1u << (entry & 7);
-            // Sending the message clears and masks what EIAC names.
-            card.icr &= ~(cause[i] & R(EIAC));
-            card.ims &= ~(cause[i] & R(EIAC));
-            if (cause[i] == OTHER)
-                card.ims &= ~OTHER;
-        }
-    }
-    else if (d.kind == LL_PCI_MSI)
-        d.pending |= 1;
-    else
-        d.line = true;
-}
+/*
+ * A model has card_power, card_config, card_bar (its size), card_get, card_put, card_transmit,
+ * card_receive, card_cable (after a change) and, with a watchdog, card_resets. It fills got, empties give and sets
+ * d.pending or d.line. KINDS are the interrupts it has.
+ */
+#include CARD
 
-static void cause(ll_u32 bits)
+static unsigned bar_of(const volatile void* address, size_t* offset)
 {
-    if (bits & (LSC | 0x40))
-        bits |= OTHER;
-    card.icr |= bits;
-    raise_interrupts();
-}
-
-static void show_link(bool changed)
-{
-    const bool link = card.cable && !(card.phy[0] & 0x0800);
-    card.phy[1] = 0x7949 | (link ? 0x24 : 0);
-    card.phy[5] = link ? 0xc5e1 : 0;
-    card.phy[10] = link ? 0x3c00 : 0;
-    card.phy[17] = link ? 0xac08 : 0;
-    R(STATUS) = 0x280 | (link ? 3 : 0);
-    changed |= link != card.link;
-    card.link = link;
-    if (changed)
-        cause(LSC);
-}
-
-static void reset_card(void)
-{
-    ++card.resets;
-    memset(card.reg, 0, sizeof(card.reg));
-    card.icr = card.ims = 0;
-    card.part.length = 0;
-    d.line = false;
-    R(EECD) = 0x300 | 1 << 11; // present, loaded, 2048 words
-    R(EEMNGCTL) = 1 << 18;
-    memcpy(&R(0x5400), mac, 6);
-    R(0x5404) |= 1u << 31;
-    show_link(false);
-}
-
-static ll_u16 eeprom(unsigned word)
-{
-    ll_u16 sum = 0;
-    if (word < 3)
-        return (ll_u16)(mac[2 * word] | mac[2 * word + 1] << 8);
-    if (word == 3)
-        return 0x0400; // the checksum is valid
-    if (word != 0x3f)
-        return 0;
-    for (unsigned i = 0; i < 0x3f; ++i)
-        sum += eeprom(i);
-    return (ll_u16)(0xbaba - sum);
-}
-
-static void transmit(void)
-{
-    if (card.stuck || !card.link || !(R(TCTL) & 2))
-        return;
-    const ll_u32 count = R(TDLEN) / 16;
-    bool any = false;
-    while (count && R(TDH) != R(TDT))
-    {
-        const ll_u64 ring = R(TDBAL) | (ll_u64)R(TDBAL + 4) << 32;
-        ll_u32* item = dma(ring + 16 * R(TDH), 16);
-        CHECK(R(TDT) < count);
-        const bool context = (item[2] >> 29 & 1) && !(item[2] >> 20 & 15);
-        if (!context)
-        {
-            const unsigned size = item[2] & (item[2] >> 29 & 1 ? 0xfffff : 0xffff);
-            const void* data = dma(item[0] | (ll_u64)item[1] << 32, size);
-            CHECK(size && card.part.length + size <= 1514);
-            memcpy(card.part.data + card.part.length, data, size);
-            card.part.length += size;
-        }
-        if (item[2] >> 24 & 1)
-        {
-            CHECK(got_count < 64 && card.part.length >= 17);
-            got[got_count++] = card.part;
-            card.part.length = 0;
-            ++card.sent;
-        }
-        if (item[2] >> 27 & 1)
-        {
-            item[3] |= 1;
-            any = true;
-        }
-        R(TDH) = (R(TDH) + 1) % count;
-    }
-    if (any)
-        cause(1 | TXQ0);
-}
-
-static void receive(void)
-{
-    const ll_u32 count = R(RDLEN) / 16;
-    unsigned done = 0;
-    if (!(R(RCTL) & 2) || !card.link || !count)
-        return;
-    while (done < give_count && R(RDH) != R(RDT))
-    {
-        const ll_u64 ring = R(RDBAL) | (ll_u64)R(RDBAL + 4) << 32;
-        ll_u32* item = dma(ring + 16 * R(RDH), 16);
-        const Frame* frame = &give[done++];
-        const bool stripped = frame->vlan >= 0 && (R(CTRL) >> 30 & 1);
-        // The checksum of Ethernet stays unless the driver has it cut off.
-        const unsigned length = frame->length + (R(RCTL) >> 26 & 1 ? 0 : 4);
-        ll_u8* data = dma(item[0] | (ll_u64)item[1] << 32, length);
-        memcpy(data, frame->data, frame->length);
-        memset(data + frame->length, 0xee, length - frame->length);
-        item[0] = 0;
-        item[1] = 0;
-        item[2] = 7 | (stripped ? 8 : 0);
-        item[3] = length | (stripped ? (ll_u32)frame->vlan << 16 : 0);
-        R(RDH) = (R(RDH) + 1) % count;
-    }
-    if (done)
-        cause(0x80 | RXQ0);
-    memmove(give, give + done, (give_count - done) * sizeof(*give));
-    give_count -= done;
-}
-
-static ll_u32 card_read(ll_u32 offset)
-{
-    ll_u32 value;
-    switch (offset)
-    {
-        case ICR:
-            value = card.icr ? card.icr | (card.icr & card.ims ? 1u << 31 : 0) : 0;
-            // Reading clears, and masks when the driver asked for that.
-            if (R(CTRL_EXT) >> 27 & 1 && value >> 31)
-                card.ims &= ~R(0xe0);
-            card.icr = 0;
-            raise_interrupts();
-            return value;
-        case IMS:
-            return card.ims;
-        case STATUS:
-            // The driver waits for the end of transfers after it forbade them.
-            return R(STATUS) | (R(CTRL) >> 2 & 1 ? 0 : 1 << 19);
-        default:
-            return R(offset);
-    }
-}
-
-static void card_write(ll_u32 offset, ll_u32 value)
-{
-    switch (offset)
-    {
-        case CTRL:
-            R(CTRL) = value & ~(1u << 26 | 1u << 31);
-            if (value >> 26 & 1)
-                reset_card();
-            else if (value >> 31)
-                show_link(true);
-            return;
-        case STATUS:
-        case ICR:
-            return;
-        case EERD:
-            R(EERD) = value & 1 ? (ll_u32)eeprom(value >> 2 & 0x3fff) << 16 | 2 : value;
-            return;
-        case MDIC:
-        {
-            const unsigned at = value >> 16 & 31;
-            CHECK((value >> 21 & 31) == 1);
-            if (value >> 26 & 1)
-            {
-                card.phy[at] = (ll_u16)value;
-                if (!at && value & 0x8200)
-                {
-                    card.phy[0] &= (ll_u16)~0x8200;
-                    show_link(true);
-                }
-                R(MDIC) = value | 1u << 28;
-            }
-            else
-                R(MDIC) = (value & 0xffff0000) | card.phy[at] | 1u << 28;
-            return;
-        }
-        case ICS:
-            card.icr |= value;
-            raise_interrupts();
-            return;
-        case IMS:
-            card.ims |= value;
-            raise_interrupts();
-            return;
-        case IMC:
-            card.ims &= ~value;
-            raise_interrupts();
-            return;
-        default:
-            R(offset) = value;
-            if (offset == TDT)
-                transmit();
-    }
+    const size_t at = (size_t)((const volatile unsigned char*)address - registers[0]);
+    CHECK(at < sizeof(registers));
+    *offset = at % WINDOW;
+    CHECK(d.mapped[at / WINDOW] && *offset < card_bar((unsigned)(at / WINDOW)));
+    return (unsigned)(at / WINDOW);
 }
 
 ll_u64 ll_host_read(const volatile void* address, unsigned width)
 {
-    const size_t offset = (size_t)((const volatile unsigned char*)address - registers);
-    CHECK(d.mapped && width == 4 && offset < BAR_BYTES && !(offset & 3));
-    return card_read((ll_u32)offset);
+    size_t offset;
+    const unsigned bar = bar_of(address, &offset);
+    return card_get(bar, offset, width);
 }
 
 void ll_host_write(volatile void* address, ll_u64 value, unsigned width)
 {
-    const size_t offset = (size_t)((volatile unsigned char*)address - registers);
-    CHECK(d.mapped && width == 4 && offset < BAR_BYTES && !(offset & 3));
-    card_write((ll_u32)offset, (ll_u32)value);
-}
-
-// The configuration space as the kernel lets the domain see it: an endpoint with its PCI Express capability.
-static ll_u32 config(ll_u32 offset)
-{
-    switch (offset & ~3u)
-    {
-        case 0:
-            return 0x10d38086;
-        case 4:
-            return 0x00100006;
-        case 8:
-            return 0x02000000;
-        case 0x2c:
-            return 0x00008086;
-        case 0x34:
-            return 0xe0;
-        case 0xe0:
-            return 0x00010010;
-        case 0xf0:
-            return 0x10110000; // link status: one lane of 2.5 GT/s
-        default:
-            return 0;
-    }
+    size_t offset;
+    const unsigned bar = bar_of(address, &offset);
+    card_put(bar, offset, value, width);
 }
 
 static void coherent(ll_message* r)
@@ -467,7 +194,7 @@ static void vectors(ll_message* r)
     }
     CHECK(!d.vectors && r->flags);
     for (ll_u32 kind = LL_PCI_MSIX; kind; kind >>= 1)
-        if (r->flags & kind & ~want.refused)
+        if (r->flags & kind & ~want.refused & (KINDS))
         {
             d.kind = kind;
             d.vectors = r->length = kind == LL_PCI_MSIX ? r->length : 1;
@@ -503,8 +230,8 @@ static void wait_for_event(const ll_message* r)
     // Frames move only once the driver has said that it is there.
     const int more = d.attached && !d.told ? d.step(d.waits++) : ++d.idle < 10000;
     CHECK(d.idle < 10000);
-    transmit();
-    receive();
+    card_transmit();
+    card_receive();
     next_event(&event);
     if (!d.told && (want.stop_at ? d.event + 1 == want.stop_at : !more))
     {
@@ -535,25 +262,29 @@ void ll_host_enter(void)
             r.auxiliary = 0;
             break;
         case LL_PCI_BAR:
-            if (r.offset)
+            CHECK(r.offset < 6);
+            r.value = 0xfe000000 + (ll_u64)r.offset * WINDOW;
+            r.auxiliary = card_bar(r.offset);
+            if (!r.auxiliary)
                 r.status = LL_UNSUPPORTED;
-            r.value = 0xfe000000;
-            r.auxiliary = BAR_BYTES;
             break;
         case LL_PCI_CONFIG:
             CHECK(r.length == 1 || r.length == 2 || r.length == 4);
             CHECK(!(r.offset % r.length) && r.offset + r.length <= 4096);
             if (!r.flags)
-                r.value = config(r.offset) >> (8 * (r.offset & 3)) & (0xffffffffu >> (32 - 8 * r.length));
+                r.value = card_config(r.offset) >> (8 * (r.offset & 3)) & (0xffffffffu >> (32 - 8 * r.length));
             break;
         case LL_PCI_MAP:
-            CHECK(!r.offset && !r.value && r.length == BAR_BYTES && !d.mapped);
-            d.mapped = true;
-            r.value = (uintptr_t)registers;
+            CHECK(r.offset < 6 && !r.value && r.length && r.length == card_bar(r.offset) && !d.mapped[r.offset]);
+            d.mapped[r.offset] = true;
+            r.value = (uintptr_t)registers[r.offset];
             break;
         case LL_PCI_UNMAP:
-            CHECK(d.mapped && r.value == (uintptr_t)registers);
-            d.mapped = false;
+        {
+            const size_t bar = (size_t)(r.value - (uintptr_t)registers) / WINDOW;
+            CHECK(bar < 6 && r.value == (uintptr_t)registers[bar] && d.mapped[bar]);
+            d.mapped[bar] = false;
+        }
             break;
         case LL_PCI_COHERENT:
             coherent(&r);
@@ -596,15 +327,10 @@ static bool run(const char* test, Step* step, size_t pages)
     d.step = step;
     memset(&wire, 0, sizeof(wire));
     memset(&net, 0, sizeof(net));
-    memset(&card, 0, sizeof(card));
-    card.cable = !want.down;
-    card.phy[0] = 0x1140;
-    card.phy[2] = 0x0141;
-    card.phy[3] = 0x0cb1;
-    card.phy[15] = 0x3000;
-    reset_card();
-    card.resets = 0;
+    machine.cable = !want.down;
+    machine.stuck = false;
     got_count = give_count = 0;
+    card_power();
     wire.header = (ll_header){.magic = LL_MAGIC, .major = LL_MAJOR, .minor = LL_PCI_MINOR, .size = sizeof(ll_exchange),
                               .target = LL_X86_64, .offered = LL_PCI | LL_ETHERNET, .required = LL_PCI | LL_ETHERNET,
                               .generation = GENERATION, .device = DEVICE, .page_size = LL_PAGE,
@@ -618,7 +344,9 @@ static bool run(const char* test, Step* step, size_t pages)
         return false;
     ll_main(&wire, &net, heap, pages * LL_PAGE);
     // The driver gave everything back.
-    CHECK(!ll_heap_used() && !d.coherent && !d.vectors && !d.mapped && !d.master);
+    CHECK(!ll_heap_used() && !d.coherent && !d.vectors && !d.master);
+    for (unsigned i = 0; i < 6; ++i)
+        CHECK(!d.mapped[i]);
     return true;
 }
 
@@ -757,8 +485,8 @@ static int cable(unsigned turn)
             CHECK(!net.link.up);
             if (d.now - since < 300)
                 return 1;
-            card.cable = true;
-            show_link(false);
+            machine.cable = true;
+            card_cable();
             break;
         case 1:
         case 4:
@@ -775,8 +503,8 @@ static int cable(unsigned turn)
             if (phase == 5)
                 return 0;
             // These are lost, and the native side gets their credit back.
-            card.cable = false;
-            show_link(false);
+            machine.cable = false;
+            card_cable();
             for (unsigned i = 0; i < 6; ++i)
                 native_sends(100, i);
             since = 1; // the one that got through
@@ -785,16 +513,18 @@ static int cable(unsigned turn)
             if (!link_is(false) || d.finished != since + 6)
                 return 1;
             CHECK(!got_count);
-            card.cable = true;
-            show_link(false);
+            machine.cable = true;
+            card_cable();
     }
     ++phase;
     return 1;
 }
 
 // The card stops sending. The driver notices, resets it and goes on.
+#ifndef NO_WATCHDOG
 static int stuck(unsigned turn)
 {
+    static unsigned before;
     if (!turn)
         phase = 0;
     CHECK(d.now < 20000);
@@ -803,15 +533,15 @@ static int stuck(unsigned turn)
         case 0:
             if (!net.link.up)
                 return 1;
-            card.stuck = true;
-            card.resets = 0;
+            machine.stuck = true;
+            before = card_resets();
             for (unsigned i = 0; i < 8; ++i)
                 native_sends(200, i);
             break;
         case 1:
-            if (!card.resets)
+            if (card_resets() == before)
                 return 1;
-            card.stuck = false;
+            machine.stuck = false;
             break;
         case 2:
             if (!net.link.up || d.finished < 8)
@@ -827,6 +557,8 @@ static int stuck(unsigned turn)
     ++phase;
     return 1;
 }
+
+#endif
 
 // More frames than the native side takes. Losses are counted and the stream goes on.
 static int flood(unsigned turn)
@@ -877,6 +609,7 @@ static int slow(unsigned turn)
     return taken < 1000;
 }
 
+#ifdef VLAN
 // The card takes a tag off, and the native side sees the frame as it was on the cable.
 static int tagged(unsigned turn)
 {
@@ -901,6 +634,8 @@ static int tagged(unsigned turn)
     phase = 1000;
     return 0;
 }
+
+#endif
 
 static int nothing(unsigned turn)
 {
@@ -941,25 +676,30 @@ int main(int argc, char** argv)
     want.verbose = argc > 1;
     CHECK(run("start and stop", until_linked, 1024));
     test_traffic("traffic with MSI-X", 0);
-    test_traffic("traffic with MSI", LL_PCI_MSIX);
+    if ((KINDS)&LL_PCI_MSI)
+        test_traffic("traffic with MSI", LL_PCI_MSIX);
     test_traffic("traffic with a line", LL_PCI_MSIX | LL_PCI_MSI);
     want.down = true;
     CHECK(run("cable", cable, 1024));
     want.down = false;
+#ifndef NO_WATCHDOG
     CHECK(run("stuck card", stuck, 1024));
+#endif
     CHECK(run("flood", flood, 1024));
     CHECK(run("slow reader", slow, 1024));
+#ifdef VLAN
     CHECK(run("tagged frame", tagged, 1024) && phase == 1000);
+#endif
     // The supervisor may stop the domain at any time, also while the driver sleeps in its probe.
     for (want.stop_at = 1; want.stop_at < 60; ++want.stop_at)
         CHECK(run("early stop", nothing, 1024));
     want.stop_at = 0;
     // Too little memory: either an orderly end by the runtime, or a driver that works with less.
     unsigned refused = 0;
-    for (size_t pages = 16; pages <= 512; pages += 16)
+    for (size_t pages = 2; pages <= 512; pages += pages < 16 ? 2 : 16)
         refused += !run_alone("little memory", both_ways, pages);
-    CHECK(refused > 0 && refused < 8);
-    printf("liblinux scope=hosted driver=e1000e traffic=pass msi=pass line=pass cable=pass hang=pass flood=pass "
-           "backlog=pass vlan=pass stop=pass memory=pass\n");
+    CHECK(refused > 0 && refused < 15);
+    printf("liblinux scope=hosted driver=" DRIVER " traffic=pass kinds=%u cable=pass flood=pass backlog=pass stop=pass "
+           "memory=pass\n", (unsigned)(KINDS));
     return 0;
 }

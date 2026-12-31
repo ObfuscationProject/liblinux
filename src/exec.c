@@ -353,11 +353,13 @@ bool ll_exec_run(void)
 	while (turns && run_timer())
 		--turns;
 	for (; turns; --turns) {
-		if (!run_next_poll()) {
-			if (list_empty(&works))
-				break;
+		const bool polled = run_next_poll();
+
+		/* In turns, because a driver without memory asks for a poll again and again. */
+		if (!list_empty(&works))
 			run_work(list_first_entry(&works, struct work_struct, entry));
-		}
+		else if (!polled)
+			break;
 		BUG_ON(bh_off || spinning || ll_rtnl.taken);
 	}
 	return turns != 0;

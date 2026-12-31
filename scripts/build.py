@@ -19,7 +19,12 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = json.loads((ROOT / "linux.json").read_bytes())
-BUSES = ("virtio", "pci")
+# Which files of the runtime are only for some buses.
+BUSES = {
+    "virtio": {"virtio.c", "virtio_device.c"},
+    "pci": {"pci.c"},
+    "virtio_pci": {"pci.c", "virtio_pci.c", "virtio_device.c"},
+}
 TARGETS = {
     "x86_64": ["-mno-red-zone", "-mcmodel=small"],
     "aarch64": ["-mgeneral-regs-only", "-mno-outline-atomics"],
@@ -78,7 +83,7 @@ def unpack(archives: Path, tree: Path) -> Path:
 
 def sources(driver: str, tree: Path) -> list[Path]:
     """The runtime with the bus of this driver, and the files of the driver."""
-    unused = {f"{bus}.c" for bus in BUSES} - {PIN["drivers"][driver]["bus"] + ".c"}
+    unused = set().union(*BUSES.values()) - BUSES[PIN["drivers"][driver]["bus"]]
     return [*(path for path in sorted((ROOT / "src").glob("*.c")) if path.name not in unused),
             *(tree / name for name in PIN["files"] if name.startswith(PIN["drivers"][driver]["files"]) and name.endswith(".c"))]
 
@@ -116,10 +121,16 @@ def symbol(program: Path, name: str) -> bytes:
     raise ValueError(f"{program} has no {name}")
 
 
-def matches(program: Path) -> list[bytes]:
+def matches(program: Path, bus: str) -> list[bytes]:
     """Every function that the driver names in its table, as the package lists them for the kernel."""
-    table, found = symbol(program, "ll_table_pci"), []
-    any_id = 0xffffffff
+    found, any_id = [], 0xffffffff
+    if bus == "virtio_pci":
+        # struct virtio_device_id: a device type, which a modern PCI function has in its own number.
+        table = [entry for entry in struct.iter_unpack("<II", symbol(program, "ll_table_virtio")) if entry[0]]
+        if any(vendor != any_id for _, vendor in table):
+            raise ValueError("a virtio driver for one vendor")
+        return [struct.pack("<4I", 0x1af4 | 0x1040 + device << 16, any_id, 0, 0) for device, _ in table]
+    table = symbol(program, "ll_table_pci")
     # struct pci_device_id of include/ll/pci.h
     for vendor, device, subvendor, subdevice, code, mask in struct.iter_unpack("<6I16x", table):
         if not (vendor or device or subvendor or mask):
@@ -142,7 +153,7 @@ def manifest(arch: str, bus: str, program: Path) -> bytes:
         return struct.pack("<16I", magic, major, minor, machine, page, services, virtio, device, heap, queue_depth,
                            tick, vectors, receive_credit, transmit_credit, 0, 0)
     # A PCI function with an Ethernet service: heap in pages, image limit in pages.
-    found = matches(program)
+    found = matches(program, bus)
     minor, services, run, heap, image_pages = 4, 4 | 8, 65536, 1024, 256
     return struct.pack("<16I", magic, major, minor, machine, page, services, len(found), run, heap, 0, tick, vectors,
                        image_pages, 1, 0, 0) + b"".join(found)
@@ -156,8 +167,10 @@ def test(args: argparse.Namespace) -> None:
         out = args.build / ("host-sanitized" if args.sanitize else "host") / driver
         flags = ["-g", "-O1", *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if args.sanitize else [])]
         objects = compile_all(args.cc, [*flags, "-DLL_HOST", "-fno-builtin", "-U_FORTIFY_SOURCE"], driver, tree, out)
-        subprocess.run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags, "-I", ROOT / "exchange",
-                        ROOT / "tests" / f"{about['bus']}.c", *objects, "-o", out / "test"], check=True)
+        model = "virtio" if about["bus"] == "virtio" else "pci"
+        card = [f'-DCARD="card_{about["card"]}.h"'] if "card" in about else []
+        subprocess.run([args.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags, *card, "-I", ROOT / "exchange",
+                        ROOT / "tests" / f"{model}.c", *objects, "-o", out / "test"], check=True)
         subprocess.run([out / "test"], check=True, timeout=300)
 
 

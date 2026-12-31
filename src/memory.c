@@ -219,11 +219,12 @@ char *kstrdup(const char *text, gfp_t flags)
 	return text ? kmemdup(text, strlen(text) + 1, flags) : NULL;
 }
 
-/* A shared page serves several buffers. Its owner starts over once all of them are gone. */
+/*
+ * A shared page serves several buffers. Its owner starts over once all of them are gone. Without
+ * memory for the next page the owner keeps the one it has: virtio_net finds its mapping through it.
+ */
 bool skb_page_frag_refill(unsigned int size, struct page_frag *frag, gfp_t flags)
 {
-	unsigned int order = 2;
-
 	if (frag->page) {
 		if (atomic_read(&frag->page->count.refs) == 1) {
 			frag->offset = 0;
@@ -232,21 +233,18 @@ bool skb_page_frag_refill(unsigned int size, struct page_frag *frag, gfp_t flags
 		}
 		if (frag->offset + size <= frag->size)
 			return true;
-		put_page(frag->page);
-		frag->page = NULL;
 	}
-	frag->offset = 0;
-	for (;; --order) {
-		if (size > PAGE_SIZE << order)
-			return false;
-		frag->page = ll_alloc_pages(flags, order);
-		if (frag->page) {
-			frag->size = PAGE_SIZE << order;
-			return true;
-		}
-		if (!order)
-			return false;
+	for (unsigned int order = 3; order-- && size <= PAGE_SIZE << order;) {
+		struct page *page = ll_alloc_pages(flags, order);
+
+		if (!page)
+			continue;
+		if (frag->page)
+			put_page(frag->page);
+		*frag = (struct page_frag){ .page = page, .size = PAGE_SIZE << order };
+		return true;
 	}
+	return false;
 }
 
 void *napi_alloc_frag(unsigned int size)
