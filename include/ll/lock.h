@@ -167,6 +167,14 @@ static inline int kref_put_lock(struct kref *ref, void (*release)(struct kref *r
 	return 0;
 }
 
+/* A function for __free(name). In its text _T is the variable. */
+#define DEFINE_FREE(name, type, text) \
+	static inline void ll_free_##name(void *variable) \
+	{ \
+		type _T = *(type *)variable; \
+		text; \
+	}
+
 /* guard(name)(lock) holds the lock until the end of the scope. */
 #define LL_GUARD(name, type, take, give) \
 	typedef type *class_##name##_t; \

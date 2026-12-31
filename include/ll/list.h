@@ -44,6 +44,7 @@ static inline void list_del(struct list_head *entry)
 	/* Not in a list and not an empty one. Using it is a fault. */
 	entry->next = entry->prev = NULL;
 }
+#define __list_del_entry(entry) ll_list_join((entry)->prev, (entry)->next)
 static inline void list_replace(struct list_head *old, struct list_head *entry)
 {
 	ll_list_join(entry, old->next);

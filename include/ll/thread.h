@@ -11,7 +11,9 @@
 #define TASK_RUNNING 0u
 #define TASK_INTERRUPTIBLE 1u
 #define TASK_UNINTERRUPTIBLE 2u
+#define TASK_NORMAL (TASK_INTERRUPTIBLE | TASK_UNINTERRUPTIBLE)
 
+#define TASK_COMM_LEN 16
 struct task_struct {
 	/* In the queue of those that may run, or empty. */
 	struct list_head ready;
@@ -21,6 +23,7 @@ struct task_struct {
 	void (*function)(void *data);
 	void *data;
 	const char *comm;
+	int pid;
 };
 
 extern struct task_struct *ll_current;
@@ -44,6 +47,8 @@ static inline long schedule_timeout_uninterruptible(long ticks)
 	return schedule_timeout(ticks);
 }
 int wake_up_process(struct task_struct *task);
+#define wake_up_state(task, state) ((task)->__state & (state) ? wake_up_process(task) : 0)
+#define get_task_comm(to, task) ((void)strscpy(to, (task)->comm))
 /* The program behind the request that this thread works on wants it to end early. */
 static inline int signal_pending(const struct task_struct *task)
 {
@@ -125,6 +130,18 @@ void __wake_up(wait_queue_head_t *queue, unsigned int mode, int exclusive, void 
 	})
 #define wait_event(queue, condition) \
 	((void)ll_wait_event(queue, condition, TASK_UNINTERRUPTIBLE, MAX_SCHEDULE_TIMEOUT))
+/* The caller holds the lock whenever the condition is looked at. */
+#define wait_event_lock_irq(queue, condition, lock) \
+	do { \
+		while (!(condition)) { \
+			DEFINE_WAIT(entry_); \
+			prepare_to_wait(&(queue), &entry_, TASK_UNINTERRUPTIBLE); \
+			spin_unlock_irq(&(lock)); \
+			schedule(); \
+			finish_wait(&(queue), &entry_); \
+			spin_lock_irq(&(lock)); \
+		} \
+	} while (0)
 #define wait_event_timeout(queue, condition, ticks) ll_wait_event(queue, condition, TASK_UNINTERRUPTIBLE, ticks)
 #define wait_event_interruptible(queue, condition) \
 	(ll_wait_event(queue, condition, TASK_INTERRUPTIBLE, MAX_SCHEDULE_TIMEOUT) < 0 ? -ERESTARTSYS : 0)

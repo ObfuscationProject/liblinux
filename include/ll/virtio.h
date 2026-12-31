@@ -9,6 +9,11 @@
 #include "device.h"
 
 #define VIRTIO_DEV_ANY_ID 0xffffffffu
+#define VIRTIO_ID_NET 1
+#define VIRTIO_ID_GPU 16
+#define VIRTIO_RING_F_INDIRECT_DESC 28
+#define VIRTIO_F_VERSION_1 32
+#define VIRTIO_F_ACCESS_PLATFORM 33
 struct virtio_device_id {
 	u32 device, vendor;
 };
@@ -27,8 +32,14 @@ struct virtqueue_info {
 	bool ctx;
 };
 struct irq_affinity;
+struct virtio_shm_region {
+	u64 addr, len;
+};
 struct virtio_config_ops {
 	void (*get)(struct virtio_device *vdev, unsigned int offset, void *to, unsigned int size);
+	/* NULL when the transport has no such thing. */
+	void (*set)(struct virtio_device *vdev, unsigned int offset, const void *from, unsigned int size);
+	bool (*get_shm_region)(struct virtio_device *vdev, struct virtio_shm_region *region, u8 id);
 	void (*del_vqs)(struct virtio_device *vdev);
 };
 struct virtio_device {
@@ -48,6 +59,7 @@ struct virtio_driver {
 	int (*validate)(struct virtio_device *vdev);
 	int (*probe)(struct virtio_device *vdev);
 	void (*remove)(struct virtio_device *vdev);
+	void (*shutdown)(struct virtio_device *vdev);
 	void (*config_changed)(struct virtio_device *vdev);
 	int (*freeze)(struct virtio_device *vdev);
 	int (*restore)(struct virtio_device *vdev);
@@ -91,6 +103,14 @@ void virtio_config_driver_disable(struct virtio_device *vdev);
 #define virtio_cread_feature(vdev, bit, type, member, to) \
 	({ int result_ = -ENOENT; \
 	   if (virtio_has_feature(vdev, bit)) { virtio_cread_le(vdev, type, member, to); result_ = 0; } result_; })
+#define virtio_cwrite_le(vdev, type, member, from) \
+	({ const __typeof__(((type *)0)->member) value_ = *(from); \
+	   (vdev)->config->set(vdev, offsetof(type, member), &value_, sizeof(value_)); })
+#define virtio_get_shm_region(vdev, region, id) \
+	((vdev)->config->get_shm_region && (vdev)->config->get_shm_region(vdev, region, id))
+/* Buffers always go through addresses for the device. */
+#define virtio_has_dma_quirk(vdev) ((void)(vdev), false)
+bool is_virtio_device(const struct device *dev);
 #define virtio_cwrite8(vdev, offset, value) ((void)(vdev), (void)(offset), (void)(value), ll_refuse("virtio_cwrite8"))
 void ll_refuse(const char *name) __noreturn;
 
@@ -115,6 +135,7 @@ bool virtqueue_notify(struct virtqueue *queue);
 bool virtqueue_kick(struct virtqueue *queue);
 void virtqueue_disable_cb(struct virtqueue *queue);
 unsigned int virtqueue_enable_cb_prepare(struct virtqueue *queue);
+bool virtqueue_enable_cb(struct virtqueue *queue);
 bool virtqueue_enable_cb_delayed(struct virtqueue *queue);
 bool virtqueue_poll(struct virtqueue *queue, unsigned int seen);
 bool virtqueue_is_broken(const struct virtqueue *queue);

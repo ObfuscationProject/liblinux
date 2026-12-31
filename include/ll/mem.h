@@ -14,6 +14,12 @@
 #define __GFP_ZERO 0x100u
 #define __GFP_NOWARN 0x200u
 #define __GFP_COMP 0x400u
+#define __GFP_ACCOUNT 0u
+/* Running out ends the domain. */
+#define __GFP_NOFAIL 0x1000u
+#define GFP_KERNEL_ACCOUNT GFP_KERNEL
+#define ARCH_KMALLOC_MINALIGN 16
+#define ARCH_DMA_MINALIGN 128
 
 /* Memory comes only from what the supervisor granted. Running out returns NULL. */
 void *ll_alloc(size_t size, gfp_t flags);

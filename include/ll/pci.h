@@ -94,6 +94,10 @@ struct pci_device_id {
 };
 #define PCI_ANY_ID (~0u)
 #define PCI_VENDOR_ID_INTEL 0x8086
+#define PCI_VENDOR_ID_REDHAT_QUMRANET 0x1af4
+#define PCI_VENDOR_ID_LOONGSON 0x0014
+#define PCI_CLASS_DISPLAY_VGA 0x0300
+#define PCI_CLASS_DISPLAY_OTHER 0x0380
 #define PCI_DEVICE(vend, dev) \
 	.vendor = (vend), .device = (dev), .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID
 #define PCI_VDEVICE(vend, dev) PCI_DEVICE(PCI_VENDOR_ID_##vend, dev), .class = 0, .class_mask = 0
@@ -163,6 +167,15 @@ struct pci_bus {
 	struct pci_dev *self;
 	u8 number;
 };
+/* Places on the bus as Linux writes them down. Nothing is known of other devices. */
+struct resource {
+	resource_size_t start, end;
+	const char *name;
+	struct resource *child, *sibling;
+};
+extern struct resource iomem_resource;
+#define devm_request_mem_region(dev, start, size, name) \
+	((void)(dev), (void)(start), (void)(size), (void)(name), &iomem_resource)
 struct ll_resource {
 	resource_size_t start, size;
 	unsigned int flags;
@@ -181,6 +194,14 @@ struct pci_dev {
 	struct ll_resource resource[PCI_STD_NUM_BARS];
 };
 #define to_pci_dev(device) container_of(device, struct pci_dev, dev)
+#define pci_domain_nr(bus) ((void)(bus), 0)
+#define pci_is_vga(pdev) ((pdev)->class >> 8 == PCI_CLASS_DISPLAY_VGA)
+bool dev_is_pci(const struct device *dev);
+/* The domain sees one function. */
+#define pci_get_device(vendor, device, from) \
+	((void)(vendor), (void)(device), (void)(from), (struct pci_dev *)NULL)
+#define pci_dev_put(pdev) ((void)(pdev))
+#define dma_set_max_seg_size(dev, size) ((void)(dev), (void)(size))
 #define pci_name(pdev) dev_name(&(pdev)->dev)
 #define PCI_FUNC(devfn) ((devfn) & 7)
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 31)

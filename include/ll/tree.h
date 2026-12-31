@@ -100,14 +100,14 @@ static inline void rb_erase_augmented_cached(struct rb_node *node, struct rb_roo
 		name##_copy(old, node); \
 		name##_propagate(old, rb_parent(old)); \
 	} \
-	scope const struct rb_augment_callbacks name = { name##_propagate, name##_copy, name##_rotate }
+	scope const struct rb_augment_callbacks name = { name##_propagate, name##_copy, name##_rotate };
 
 /*
  * Intervals from START to LAST, both included, ordered by START. Each node knows the largest LAST
  * below it. The iteration gives those that touch start..last in their order.
  */
 #define INTERVAL_TREE_DEFINE(type, field, value_type, value, START, LAST, scope, name) \
-	RB_DECLARE_CALLBACKS_MAX(static, name##_augment, type, field, value_type, value, LAST); \
+	RB_DECLARE_CALLBACKS_MAX(static, name##_augment, type, field, value_type, value, LAST) \
 	scope void name##_insert(type *node, struct rb_root_cached *root) \
 	{ \
 		struct rb_node **link = &root->rb_root.rb_node, *parent = NULL; \

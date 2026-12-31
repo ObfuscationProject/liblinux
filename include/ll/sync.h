@@ -92,6 +92,14 @@ static inline void refcount_inc(refcount_t *count)
 {
 	BUG_ON(atomic_add_return(1, &count->refs) < 2);
 }
+/* Not the last one. That stays, and the answer is false. */
+static inline bool refcount_dec_not_one(refcount_t *count)
+{
+	const int now = atomic_read(&count->refs);
+
+	BUG_ON(now < 1);
+	return now > 1 && (atomic_set(&count->refs, now - 1), true);
+}
 static inline bool refcount_dec_and_test(refcount_t *count)
 {
 	const int left = atomic_add_return(-1, &count->refs);
@@ -113,6 +121,8 @@ static inline bool test_bit(long bit, const volatile unsigned long *bits)
 	return (bits[bit / 64] >> (bit % 64)) & 1;
 }
 
+#define clear_bit_unlock(bit, bits) \
+	((void)__atomic_and_fetch(&(bits)[(bit) / 64], ~(1ul << ((bit) % 64)), __ATOMIC_RELEASE))
 static inline bool test_and_set_bit(long bit, volatile unsigned long *bits)
 {
 	return (__atomic_fetch_or(&bits[bit / 64], 1ul << (bit % 64), __ATOMIC_SEQ_CST) >> (bit % 64)) & 1;
@@ -134,15 +144,20 @@ static inline unsigned long ll_next_bit(const unsigned long *bits, unsigned long
 #define BITS_PER_LONG 64
 #define BITS_TO_LONGS(count) DIV_ROUND_UP(count, BITS_PER_LONG)
 
-typedef struct {
+typedef struct raw_spinlock {
 	bool taken;
 } spinlock_t;
+typedef spinlock_t raw_spinlock_t;
 struct task_struct;
 struct mutex {
 	struct task_struct *owner;
 	struct list_head waiters;
 };
 
+bool ll_exec_atomic(void);
+#define in_atomic() ll_exec_atomic()
+#define in_interrupt() false
+#define in_task() true
 /* No sleep until the unlock. */
 void ll_spin_lock(bool *taken);
 void ll_spin_unlock(bool *taken);
@@ -167,6 +182,40 @@ int mutex_lock_interruptible(struct mutex *lock);
 bool mutex_trylock(struct mutex *lock);
 void mutex_unlock(struct mutex *lock);
 
+/* Readers come and go without a sleep, so they are never there when a writer comes. */
+typedef struct {
+	spinlock_t lock;
+} rwlock_t;
+#define rwlock_init(at) spin_lock_init(&(at)->lock)
+#define read_lock(at) spin_lock(&(at)->lock)
+#define read_unlock(at) spin_unlock(&(at)->lock)
+#define write_lock(at) spin_lock(&(at)->lock)
+#define write_unlock(at) spin_unlock(&(at)->lock)
+#define read_lock_irqsave(at, flags) spin_lock_irqsave(&(at)->lock, flags)
+#define read_unlock_irqrestore(at, flags) spin_unlock_irqrestore(&(at)->lock, flags)
+#define write_lock_irqsave(at, flags) spin_lock_irqsave(&(at)->lock, flags)
+#define write_unlock_irqrestore(at, flags) spin_unlock_irqrestore(&(at)->lock, flags)
+
+/* Who holds what is not recorded, so these say nothing about it. The locks check themselves. */
+struct lockdep_map {
+};
+struct lock_class_key {
+};
+#define STATIC_LOCKDEP_MAP_INIT(name, key) { }
+#define lock_acquire_shared_recursive(...) do { } while (0)
+#define lock_release(...) do { } while (0)
+#define RCU_LOCKDEP_WARN(condition, text) do { } while (0)
+#define lockdep_assert(condition) do { } while (0)
+#define lockdep_assert_once(condition) do { } while (0)
+#define lockdep_assert_held(lock) do { } while (0)
+#define lockdep_assert_held_once(lock) do { } while (0)
+#define lockdep_assert_none_held_once() do { } while (0)
+#define lockdep_is_held(lock) true
+#define might_lock(lock) do { } while (0)
+#define might_fault() barrier()
+#define might_alloc(flags) ((void)(flags))
+#define assert_spin_locked(lock) BUG_ON(!(lock)->taken)
+
 #define cpu_relax() barrier()
 /* A driver may call this in a loop that waits for its device. The supervisor sees the call. */
 void cond_resched(void);
@@ -176,28 +225,53 @@ void cond_resched(void);
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); spin_unlock(lock); } while (0)
 #define spin_lock_irq(lock) spin_lock(lock)
 #define spin_unlock_irq(lock) spin_unlock(lock)
+/* True with the lock held when the count reached zero. */
+static inline bool atomic_dec_and_mutex_lock(atomic_t *count, struct mutex *lock)
+{
+	mutex_lock(lock);
+	if (atomic_dec_and_test(count))
+		return true;
+	mutex_unlock(lock);
+	return false;
+}
 #define DEFINE_MUTEX(name) struct mutex name = { NULL, LIST_HEAD_INIT((name).waiters) }
+#define raw_spin_lock_init(lock) spin_lock_init(lock)
+#define raw_spin_lock_irqsave(lock, flags) spin_lock_irqsave(lock, flags)
+#define raw_spin_unlock_irqrestore(lock, flags) spin_unlock_irqrestore(lock, flags)
+#define raw_spin_trylock_irqsave(lock, flags) \
+	({ const bool free_ = !(lock)->taken; if (free_) raw_spin_lock_irqsave(lock, flags); free_; })
+#define local_irq_disable() barrier()
+#define local_irq_enable() barrier()
 #define DEFINE_SPINLOCK(name) spinlock_t name = { false }
 #define might_sleep() barrier()
 
 /* Order of accesses to memory that a device shares. */
 #if defined(__aarch64__)
-#define mb() __asm__ volatile("dsb sy" ::: "memory")
-#define rmb() __asm__ volatile("dsb ld" ::: "memory")
-#define wmb() __asm__ volatile("dsb st" ::: "memory")
-#define dma_rmb() __asm__ volatile("dmb oshld" ::: "memory")
-#define dma_wmb() __asm__ volatile("dmb oshst" ::: "memory")
-#define smp_mb() __asm__ volatile("dmb ish" ::: "memory")
+#define mb() ({ __asm__ volatile("dsb sy" ::: "memory"); })
+#define rmb() ({ __asm__ volatile("dsb ld" ::: "memory"); })
+#define wmb() ({ __asm__ volatile("dsb st" ::: "memory"); })
+#define dma_rmb() ({ __asm__ volatile("dmb oshld" ::: "memory"); })
+#define dma_wmb() ({ __asm__ volatile("dmb oshst" ::: "memory"); })
+#define smp_mb() ({ __asm__ volatile("dmb ish" ::: "memory"); })
 #else
-#define mb() __asm__ volatile("mfence" ::: "memory")
-#define rmb() __asm__ volatile("lfence" ::: "memory")
-#define wmb() __asm__ volatile("sfence" ::: "memory")
+#define mb() ({ __asm__ volatile("mfence" ::: "memory"); })
+#define rmb() ({ __asm__ volatile("lfence" ::: "memory"); })
+#define wmb() ({ __asm__ volatile("sfence" ::: "memory"); })
 #define dma_rmb() barrier()
 #define dma_wmb() barrier()
-#define smp_mb() __asm__ volatile("lock; addl $0,-4(%%rsp)" ::: "memory", "cc")
+#define smp_mb() ({ __asm__ volatile("lock; addl $0,-4(%%rsp)" ::: "memory", "cc"); })
 #endif
 #define smp_rmb() dma_rmb()
 #define smp_wmb() dma_wmb()
+#define smp_load_acquire(pointer) __atomic_load_n(pointer, __ATOMIC_ACQUIRE)
+#define smp_store_release(pointer, value) __atomic_store_n(pointer, value, __ATOMIC_RELEASE)
+#define smp_store_mb(place, value) __atomic_store_n(&(place), value, __ATOMIC_SEQ_CST)
+#define smp_mb__before_atomic() smp_mb()
+#define smp_mb__after_atomic() smp_mb()
+#define cmpxchg(pointer, old, next) \
+	({ __typeof__(*(pointer)) seen_ = (old); \
+	   __atomic_compare_exchange_n(pointer, &seen_, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); seen_; })
+#define xchg(pointer, next) __atomic_exchange_n(pointer, next, __ATOMIC_SEQ_CST)
 #define prefetch(address) __builtin_prefetch(address)
 
 /* No reader can be suspended while an update runs, so a grace period is always over. */
@@ -212,6 +286,8 @@ void cond_resched(void);
 #define rcu_dereference_raw(pointer) READ_ONCE(pointer)
 #define rcu_pointer_handoff(pointer) (pointer)
 #define rcu_read_lock_held() true
+#define RCU_INITIALIZER(value) (value)
+#define unrcu_pointer(pointer) (pointer)
 #define rcu_replace_pointer(pointer, value, condition) \
 	({ __auto_type before_ = (pointer); (void)(condition); rcu_assign_pointer(pointer, value); before_; })
 #define synchronize_rcu() barrier()
@@ -349,6 +425,10 @@ struct delayed_work {
 };
 void ll_init_work(struct work_struct *work, work_func_t func);
 #define INIT_WORK(item, func) ll_init_work(item, func)
+#define INIT_WORK_ONSTACK(item, func) INIT_WORK(item, func)
+#define destroy_work_on_stack(item) ((void)(item))
+/* The item that the caller's thread works on, or NULL. */
+struct work_struct *current_work(void);
 #define INIT_DELAYED_WORK(item, func) \
 	do { ll_init_work(&(item)->work, func); INIT_LIST_HEAD(&(item)->timer); (item)->armed = false; } while (0)
 #define WQ_UNBOUND 1u

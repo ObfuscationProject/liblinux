@@ -186,6 +186,16 @@ bool queue_work(struct workqueue_struct *queue, struct work_struct *work)
 	return true;
 }
 
+struct work_struct *current_work(void)
+{
+	const struct worker *worker;
+
+	list_for_each_entry(worker, &workers, entry)
+		if (worker->task == current)
+			return worker->work;
+	return NULL;
+}
+
 /* A thread that waits for the end of its own work never wakes up. */
 static void check_waiter(const struct work_struct *work)
 {
