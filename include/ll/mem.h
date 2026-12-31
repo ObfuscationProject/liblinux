@@ -19,7 +19,8 @@
 #define __GFP_NOFAIL 0x1000u
 #define GFP_KERNEL_ACCOUNT GFP_KERNEL
 #define ARCH_KMALLOC_MINALIGN 16
-#define ARCH_DMA_MINALIGN 128
+/* Devices see the caches, so a buffer may share a line with other data. */
+#define ARCH_DMA_MINALIGN 8
 
 /* Memory comes only from what the supervisor granted. Running out returns NULL. */
 void *ll_alloc(size_t size, gfp_t flags);
